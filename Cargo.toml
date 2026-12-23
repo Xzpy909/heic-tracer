@@ -1,0 +1,20 @@
+[package]
+name = "heic-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "HEIC still image decoder in pure Rust with no dependencies"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/heic-tracer"
+readme = "README.md"
+categories = ["multimedia::images", "multimedia::encoding"]
+keywords = ["heic", "heif", "hevc", "decoder", "image"]
+
+[dependencies]
+
+[profile.release]
+debug = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
