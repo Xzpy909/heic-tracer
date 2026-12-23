@@ -48,9 +48,11 @@ files in `tests/data` were made.
 
 ## Origin
 
-Written from the published specifications: ITU-T H.265 (HEVC), ISO/IEC 23008-12
-(HEIF) and ISO/IEC 14496-12. No code was taken from other decoders; they serve
-only to check results.
+Implements ITU-T H.265 (HEVC), ISO/IEC 23008-12 (HEIF) and ISO/IEC 14496-12.
+Claude wrote it from its knowledge of these specifications, without the
+documents at hand, and corrected it by comparing results with other decoders.
+No source code of other decoders was opened or copied. The section numbers in
+comments have not been checked against the documents.
 
 HEVC is covered by patents in some countries. The licenses below do not grant
 rights to patents of third parties.
