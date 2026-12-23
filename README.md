@@ -27,6 +27,7 @@ To try it on a file:
 | HEVC | all intra tools of the Main, Main 10 and Main Still Picture profiles, also with 12 bits and with 4:0:0, 4:2:2 and 4:4:4 chroma |
 
 Not supported, and reported as `Error::Unsupported`: overlay images (`iovl`),
+image sequences,
 other codecs in HEIF such as AV1, the additional coding tools of the HEVC range
 and screen content extensions, and inter prediction. PQ and HLG images come out
 with their transfer function untouched. Exif data is not read; the rotation of
@@ -48,9 +49,11 @@ files in `tests/data` were made.
 
 ## Origin
 
-Written from the published specifications: ITU-T H.265 (HEVC), ISO/IEC 23008-12
-(HEIF) and ISO/IEC 14496-12. No code was taken from other decoders; they serve
-only to check results.
+Implements ITU-T H.265 (HEVC), ISO/IEC 23008-12 (HEIF) and ISO/IEC 14496-12.
+Claude wrote it from its knowledge of these specifications, without the
+documents at hand, and corrected it by comparing results with other decoders.
+No source code of other decoders was opened or copied. The section numbers in
+comments have not been checked against the documents.
 
 HEVC is covered by patents in some countries. The licenses below do not grant
 rights to patents of third parties.

@@ -15,8 +15,11 @@ pub(crate) use raster::Sample;
 /// `iden` items may refer to each other; real files do not nest them.
 const MAX_NESTING: u32 = 4;
 
-const ALPHA_URNS: [&[u8]; 2] =
-    [b"urn:mpeg:hevc:2015:auxid:1", b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"];
+const ALPHA_URNS: [&[u8]; 3] = [
+    b"urn:mpeg:hevc:2015:auxid:1",
+    b"urn:mpeg:avc:2015:auxid:1",
+    b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+];
 
 struct File<'a> {
     data: &'a [u8],
@@ -27,16 +30,16 @@ struct File<'a> {
 pub(crate) fn read_info(data: &[u8]) -> Result<ImageInfo> {
     let options = Options::default();
     let file = File { data, meta: Meta::read(data)?, options: &options };
-    file.info(file.meta.primary)
+    file.info(file.primary())
 }
 
 pub(crate) fn decode(data: &[u8], options: &Options) -> Result<Image> {
     let file = File { data, meta: Meta::read(data)?, options };
-    let info = file.info(file.meta.primary)?;
+    let info = file.info(file.primary())?;
     if info.width as u64 * info.height as u64 > options.max_pixels as u64 {
         return Err(Error::TooLarge);
     }
-    let primary = file.meta.item(file.meta.primary)?;
+    let primary = file.meta.item(file.primary())?;
     let coded = file.decode_item(primary, 0)?;
     // The stream decides about the bit depth, whatever the container says.
     if options.eight_bit || coded.frame.bit_depth_luma == 8 {
@@ -55,6 +58,18 @@ struct Coded<'m> {
 }
 
 impl File<'_> {
+    /// The image to decode. Some files name a thumbnail or an auxiliary image
+    /// as the primary one; the image that it belongs to is meant then.
+    fn primary(&self) -> u32 {
+        let id = self.meta.primary;
+        [b"thmb", b"auxl"]
+            .iter()
+            .find_map(|kind| self.meta.references_from(id, kind).first())
+            .copied()
+            .filter(|&master| self.meta.item(master).is_ok())
+            .unwrap_or(id)
+    }
+
     fn info(&self, id: u32) -> Result<ImageInfo> {
         let item = self.meta.item(id)?;
         // A derived image without a property takes it from its first input.
@@ -185,7 +200,6 @@ impl File<'_> {
 
     /// Decodes an item of any supported type.
     fn decode_item<'m>(&'m self, item: &'m Item, nesting: u32) -> Result<Coded<'m>> {
-        self.meta.check_essential(item)?;
         let mut coded = match &item.kind {
             b"hvc1" => Coded { frame: self.decode_coded(item)?, transforms: Vec::new() },
             b"grid" => Coded { frame: self.decode_grid(item)?, transforms: Vec::new() },
@@ -201,6 +215,7 @@ impl File<'_> {
             b"iovl" => return Err(Error::Unsupported("overlay images")),
             _ => return Err(Error::Unsupported("image codec other than HEVC")),
         };
+        self.meta.check_essential(item)?;
         coded.transforms.extend(self.meta.properties_of(item).filter(|p| {
             matches!(p, Property::Crop(_) | Property::Rotate(_) | Property::Mirror(_))
         }));
