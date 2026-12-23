@@ -21,9 +21,10 @@ impl ColorInfo {
     pub(crate) const UNSPECIFIED: ColorInfo =
         ColorInfo { primaries: 2, transfer: 2, matrix: 2, full_range: false };
 
-    /// What applies to files that say nothing (ISO/IEC 23000-22 7.3.6.4).
+    /// What applies to files that say nothing: HEVC then implies limited
+    /// range. The rest is the usual assumption for photos.
     const DEFAULT: ColorInfo =
-        ColorInfo { primaries: 1, transfer: 13, matrix: 5, full_range: true };
+        ColorInfo { primaries: 1, transfer: 13, matrix: 5, full_range: false };
 }
 
 /// How subsampled chroma is brought to full resolution.
@@ -290,9 +291,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_description_means_limited_range() {
+        assert!(!resolve(None, None).full_range);
+        let full = ColorInfo { full_range: true, ..ColorInfo::UNSPECIFIED };
+        assert!(resolve(None, Some(full)).full_range);
+        assert!(!resolve(Some(ColorInfo::DEFAULT), Some(full)).full_range);
+    }
+
+    #[test]
     fn identity_matrix_swaps_planes() {
         let f = frame(ChromaFormat::Yuv444, 8, 1, &[&[20], &[30], &[10]]);
-        let color = ColorInfo { matrix: 0, ..ColorInfo::DEFAULT };
+        let color = ColorInfo { matrix: 0, full_range: true, ..ColorInfo::DEFAULT };
         assert_eq!(to_rgb::<u8>(&f, &color, 8, Upsampling::Bilinear), Ok(vec![10, 20, 30]));
     }
 

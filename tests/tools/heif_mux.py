@@ -97,8 +97,9 @@ class Heif:
                 entries += struct.pack(">H", essential << 15 | (pool.index(prop) + 1))
             assoc += struct.pack(">HB", i + 1, len(props)) + entries
         iprp = box(b"iprp", box(b"ipco", *pool), full(b"ipma", 0, 1, struct.pack(">I", len(self.items)), assoc))
+        visible = {primary, *(t for k, _, to in self.refs if k == b"thmb" for t in to)}
         infe = [
-            full(b"infe", 2, 0 if i + 1 == primary else 1, struct.pack(">HH4s", i + 1, 0, k), b"\0")
+            full(b"infe", 2, 0 if i + 1 in visible else 1, struct.pack(">HH4s", i + 1, 0, k), b"\0")
             for i, (k, *_) in enumerate(self.items)
         ]
         iref = [box(k, struct.pack(">HH", s, len(t)), *(struct.pack(">H", x) for x in t)) for k, s, t in self.refs]

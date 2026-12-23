@@ -27,6 +27,7 @@ To try it on a file:
 | HEVC | all intra tools of the Main, Main 10 and Main Still Picture profiles, also with 12 bits and with 4:0:0, 4:2:2 and 4:4:4 chroma |
 
 Not supported, and reported as `Error::Unsupported`: overlay images (`iovl`),
+image sequences,
 other codecs in HEIF such as AV1, the additional coding tools of the HEVC range
 and screen content extensions, and inter prediction. PQ and HLG images come out
 with their transfer function untouched. Exif data is not read; the rotation of

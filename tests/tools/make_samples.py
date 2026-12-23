@@ -91,6 +91,15 @@ def heic_samples():
     grid("grid", "yuv420p", 8, 2, 3, 175, 101)
     grid("grid_10bit_rotated", "yuv420p10le", 10, 2, 2, 100, 128, (mux.irot(3), True))
 
+    # The file wrongly names the thumbnail as its primary image.
+    file = mux.Heif()
+    config, data = mux.hevc_item(stream)
+    item = file.add(b"hvc1", data, [(config, True), (mux.ispe(W, H), False), full])
+    config, data = mux.hevc_item(encode("scale=32:24", "yuv420p", "crf=20"))
+    thumbnail = file.add(b"hvc1", data, [(config, True), (mux.ispe(32, 24), False), full])
+    file.ref(b"thmb", thumbnail, [item])
+    save_heic("primary_thumbnail", file.write(thumbnail))
+
     file = mux.Heif()
     config, data = mux.hevc_item(stream)
     item = file.add(b"hvc1", data, [(config, True), (mux.ispe(W, H), False), full])
