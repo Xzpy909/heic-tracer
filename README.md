@@ -1,0 +1,61 @@
+# heic-tracer
+
+HEIC still image decoder in pure Rust. No dependencies, no unsafe code.
+
+```rust
+let file = std::fs::read("photo.heic")?;
+let image = heic_tracer::decode(&file)?;
+// image.width, image.height, image.channels, image.pixels
+```
+
+`decode` returns the primary image as interleaved RGB (RGBA if it has an alpha
+plane). `decode_with` takes options: 8-bit output, a pixel limit, chroma
+upsampling, and whether to apply rotation and cropping. `read_info` reads the
+size and other properties without decoding.
+
+To try it on a file:
+
+    cargo run --release --example heic2ppm -- photo.heic photo.ppm
+
+## What works
+
+| Area | Supported |
+| --- | --- |
+| Container | single images, tiled images (`grid`), identity images (`iden`), alpha planes |
+| Transformations | rotation, mirroring, cropping |
+| Colour | BT.601, BT.709, BT.2020 and Display P3 matrices, full and limited range; ICC profiles are handed out, not applied |
+| HEVC | all intra tools of the Main, Main 10 and Main Still Picture profiles, also with 12 bits and with 4:0:0, 4:2:2 and 4:4:4 chroma |
+
+Not supported, and reported as `Error::Unsupported`: overlay images (`iovl`),
+other codecs in HEIF such as AV1, the additional coding tools of the HEVC range
+and screen content extensions, and inter prediction. PQ and HLG images come out
+with their transfer function untouched. Exif data is not read; the rotation of
+HEIC files does not depend on it.
+
+## The HEVC decoder
+
+`heic_tracer::hevc` knows nothing about files and can be used alone. It takes
+NAL units and returns planes of samples.
+
+## Tests
+
+`cargo test` compares decoded samples with the output of libheif, FFmpeg and
+libde265, and feeds damaged files to the decoder. `FUZZ_ROUNDS=5000 cargo test
+--release damaged` runs more of the latter. Encoders use only part of HEVC, so
+`src/hevc/stress.rs` also generates random streams with tiles, PCM blocks,
+dependent slices and so on. `tests/tools/make_samples.py` documents how the
+files in `tests/data` were made.
+
+## Origin
+
+Written from the published specifications: ITU-T H.265 (HEVC), ISO/IEC 23008-12
+(HEIF) and ISO/IEC 14496-12. No code was taken from other decoders; they serve
+only to check results.
+
+HEVC is covered by patents in some countries. The licenses below do not grant
+rights to patents of third parties.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
