@@ -3,7 +3,7 @@
 //! of the files.
 
 use heic_tracer::hevc::{decode_annex_b, Frame};
-use heic_tracer::{decode, decode_with, read_info, Error, Options, Pixels, Upsampling};
+use heic_tracer::{decode, decode_with, read_exif, read_info, Error, Options, Pixels, Upsampling};
 use std::path::{Path, PathBuf};
 
 fn data(name: &str) -> PathBuf {
@@ -79,6 +79,30 @@ fn heic_files_match_libheif() {
 }
 
 #[test]
+fn overlay_on_transparent_canvas() {
+    let mut file = std::fs::read(data("heic/overlay.heic")).unwrap();
+    let fill = [0xff, 0xff, 0x80, 0x80, 0, 0, 0xff, 0xff];
+    let at = file.windows(8).position(|w| w == fill).unwrap();
+    file[at + 6..at + 8].fill(0);
+    assert!(read_info(&file).unwrap().has_alpha);
+    let image = decode(&file).unwrap();
+    assert_eq!((image.width, image.height, image.channels), (80, 64, 4));
+    let Pixels::U8(pixels) = image.pixels else { panic!("8 bits expected") };
+    let alpha = |x: usize, y: usize| pixels[(y * 80 + x) * 4 + 3];
+    // The canvas is mirrored, so the first image is on the right.
+    assert_eq!((alpha(79, 0), alpha(0, 0), alpha(79, 63)), (255, 0, 0));
+}
+
+#[test]
+fn exif() {
+    let file = std::fs::read(data("heic/overlay.heic")).unwrap();
+    let exif = read_exif(&file).unwrap().unwrap();
+    assert_eq!((exif.len(), &exif[..8]), (26, &b"MM\0\x2a\0\0\0\x08"[..]));
+    let file = std::fs::read(data("heic/plain.heic")).unwrap();
+    assert_eq!(read_exif(&file), Ok(None));
+}
+
+#[test]
 fn options() {
     let file = std::fs::read(data("heic/grid_10bit_rotated.heic")).unwrap();
     let image = decode(&file).unwrap();
@@ -140,6 +164,7 @@ fn damaged_files_do_not_panic() {
             let result = std::panic::catch_unwind(|| {
                 if *is_heic {
                     let _ = read_info(&file);
+                    let _ = read_exif(&file);
                     let _ = decode_with(&file, &options);
                 } else {
                     let _ = decode_annex_b(&file, options.max_pixels);

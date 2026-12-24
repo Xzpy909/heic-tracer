@@ -2,17 +2,20 @@
 //! applies the image properties.
 
 mod boxes;
+mod overlay;
 mod raster;
 
-use crate::color;
+use crate::color::{self, ColorInfo};
 use crate::error::{Error, Result};
 use crate::hevc::{Decoder, Frame, Plane};
 use crate::{Image, ImageInfo, Options};
 use boxes::{Item, Meta, Property, Reader};
+use overlay::Overlay;
 use raster::Raster;
 pub(crate) use raster::Sample;
+use std::cell::Cell;
 
-/// `iden` items may refer to each other; real files do not nest them.
+/// Derived images may refer to each other; real files hardly nest them.
 const MAX_NESTING: u32 = 4;
 
 const ALPHA_URNS: [&[u8]; 3] = [
@@ -25,36 +28,93 @@ struct File<'a> {
     data: &'a [u8],
     meta: Meta<'a>,
     options: &'a Options,
+    /// Pixels that may still be produced. Grids and overlays can refer to the
+    /// same image over and over, so a small file could cause endless work.
+    budget: Cell<usize>,
+}
+
+impl<'a> File<'a> {
+    fn new(data: &'a [u8], options: &'a Options) -> Result<File<'a>> {
+        let budget = Cell::new(options.max_pixels.saturating_mul(4));
+        Ok(File { data, meta: Meta::read(data)?, options, budget })
+    }
 }
 
 pub(crate) fn read_info(data: &[u8]) -> Result<ImageInfo> {
     let options = Options::default();
-    let file = File { data, meta: Meta::read(data)?, options: &options };
+    let file = File::new(data, &options)?;
     file.info(file.primary())
 }
 
+/// Returns the Exif data of the primary image, starting at its TIFF header.
+pub(crate) fn read_exif(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let options = Options::default();
+    let file = File::new(data, &options)?;
+    let primary = file.primary();
+    let describes_primary =
+        |item: &&Item| file.meta.references_from(item.id, b"cdsc").contains(&primary);
+    let Some(item) = file.meta.items.iter().filter(|i| &i.kind == b"Exif").find(describes_primary)
+    else {
+        return Ok(None);
+    };
+    let data = file.meta.item_data(item, file.data)?;
+    // The TIFF header may be preceded by an "Exif" marker.
+    let mut r = Reader::new(&data);
+    let offset = r.u32()? as usize;
+    r.take(offset)?;
+    Ok(Some(r.rest().to_vec()))
+}
+
 pub(crate) fn decode(data: &[u8], options: &Options) -> Result<Image> {
-    let file = File { data, meta: Meta::read(data)?, options };
+    let file = File::new(data, options)?;
     let info = file.info(file.primary())?;
     if info.width as u64 * info.height as u64 > options.max_pixels as u64 {
         return Err(Error::TooLarge);
     }
-    let primary = file.meta.item(file.primary())?;
-    let coded = file.decode_item(primary, 0)?;
+    let decoded = file.decode_item(file.meta.item(file.primary())?, false, 0)?;
     // The stream decides about the bit depth, whatever the container says.
-    if options.eight_bit || coded.frame.bit_depth_luma == 8 {
-        file.finish::<u8>(primary, info, coded, 8, crate::Pixels::U8)
+    let bit_depth = if options.eight_bit { 8 } else { decoded.bit_depth() };
+    if bit_depth == 8 {
+        file.finish::<u8>(info, decoded, bit_depth, crate::Pixels::U8)
     } else {
-        let bit_depth = coded.frame.bit_depth_luma;
-        file.finish::<u16>(primary, info, coded, bit_depth, crate::Pixels::U16)
+        file.finish::<u16>(info, decoded, bit_depth, crate::Pixels::U16)
     }
 }
 
 /// A decoded item before conversion to RGB.
-struct Coded<'m> {
-    frame: Frame,
+struct Decoded<'m> {
+    content: Content<'m>,
+    /// Colour description of the container.
+    color: Option<ColorInfo>,
     /// Transformations in the order in which they apply.
     transforms: Vec<&'m Property>,
+    alpha: Option<Box<Decoded<'m>>>,
+    premultiplied: bool,
+}
+
+enum Content<'m> {
+    Frame(Frame),
+    /// Another image with transformations of its own.
+    Identity(Box<Decoded<'m>>),
+    Overlay(Overlay, Vec<Decoded<'m>>),
+}
+
+impl Decoded<'_> {
+    /// The highest bit depth of all images involved.
+    fn bit_depth(&self) -> u32 {
+        match &self.content {
+            Content::Frame(frame) => frame.bit_depth_luma,
+            Content::Identity(source) => source.bit_depth(),
+            Content::Overlay(_, images) => images.iter().map(Decoded::bit_depth).max().unwrap_or(8),
+        }
+    }
+}
+
+/// An item converted to RGB or RGBA.
+struct Rendered<T> {
+    raster: Raster<T>,
+    color: ColorInfo,
+    premultiplied: bool,
 }
 
 impl File<'_> {
@@ -117,10 +177,28 @@ impl File<'_> {
             width: width as u32,
             height: height as u32,
             bit_depth: bit_depth as u32,
-            has_alpha: self.alpha_item(id).is_some(),
+            has_alpha: self.has_alpha(item, 0),
             color,
             icc_profile,
         })
+    }
+
+    fn has_alpha(&self, item: &Item, nesting: u32) -> bool {
+        let inputs = self.meta.references_from(item.id, b"dimg");
+        let from_input = match (&item.kind, inputs) {
+            (b"iden", &[source]) if nesting < MAX_NESTING => {
+                self.meta.item(source).is_ok_and(|source| self.has_alpha(source, nesting + 1))
+            }
+            (b"iovl", _) => self.overlay(item).is_ok_and(|overlay| overlay.has_alpha()),
+            _ => false,
+        };
+        from_input || self.alpha_item(item.id).is_some()
+    }
+
+    /// Reads the description of an `iovl` item.
+    fn overlay(&self, item: &Item) -> Result<Overlay> {
+        let data = self.meta.item_data(item, self.data)?;
+        Overlay::parse(&data, self.meta.references_from(item.id, b"dimg").len())
     }
 
     /// The item that holds the alpha plane of an image.
@@ -135,91 +213,158 @@ impl File<'_> {
         })
     }
 
-    /// Converts the primary image to RGB, transforms it and adds alpha.
     fn finish<T: Sample>(
         &self,
-        primary: &Item,
         info: ImageInfo,
-        coded: Coded,
+        decoded: Decoded,
         bit_depth: u32,
         wrap: fn(Vec<T>) -> crate::Pixels,
     ) -> Result<Image> {
-        let Coded { frame, transforms } = coded;
-        let color = color::resolve(info.color, frame.color);
-        let data = color::to_rgb(&frame, &color, bit_depth, self.options.upsampling)?;
-        let (width, height) = (frame.width, frame.height);
-        drop(frame);
-        let mut raster =
-            self.transform(Raster { width, height, channels: 3, data }, &transforms)?;
-
-        let mut premultiplied_alpha = false;
-        if let Some(item) = self.alpha_item(primary.id) {
-            let Coded { frame, transforms } = self.decode_item(item, 0)?;
-            let alpha = Raster {
-                width: frame.width,
-                height: frame.height,
-                channels: 1,
-                data: color::luma::<T>(&frame, bit_depth),
-            };
-            raster = raster.with_alpha(&self.transform(alpha, &transforms)?);
-            premultiplied_alpha = self.meta.references_from(primary.id, b"prem").contains(&item.id);
-        }
+        let transform = self.options.apply_transforms;
+        let image = self.render::<T>(decoded, info.color, bit_depth, transform)?;
         Ok(Image {
-            width: raster.width as u32,
-            height: raster.height as u32,
-            channels: raster.channels as u32,
+            width: image.raster.width as u32,
+            height: image.raster.height as u32,
+            channels: image.raster.channels as u32,
             bit_depth,
-            pixels: wrap(raster.data),
-            premultiplied_alpha,
-            color,
+            pixels: wrap(image.raster.data),
+            premultiplied_alpha: image.premultiplied,
+            color: image.color,
             icc_profile: info.icc_profile,
         })
     }
 
-    fn transform<T: Sample>(
+    /// Converts an image to RGB, transforms it and adds alpha. `color` is the
+    /// colour description of an image derived from this one, if it has one.
+    fn render<T: Sample>(
         &self,
-        mut raster: Raster<T>,
-        transforms: &[&Property],
-    ) -> Result<Raster<T>> {
-        if !self.options.apply_transforms {
-            return Ok(raster);
-        }
-        for property in transforms {
-            raster = match property {
-                Property::Crop(crop) => {
-                    let area = raster::crop_area(crop, raster.width, raster.height)?;
-                    raster.crop(area)
+        decoded: Decoded,
+        color: Option<ColorInfo>,
+        bit_depth: u32,
+        transform: bool,
+    ) -> Result<Rendered<T>> {
+        let color = color.or(decoded.color);
+        let mut image = match decoded.content {
+            Content::Frame(frame) => {
+                let color = color::resolve(color, frame.color);
+                let data = color::to_rgb(&frame, &color, bit_depth, self.options.upsampling)?;
+                let (width, height) = (frame.width, frame.height);
+                let raster = Raster { width, height, channels: 3, data };
+                Rendered { raster, color, premultiplied: false }
+            }
+            Content::Identity(source) => self.render(*source, color, bit_depth, transform)?,
+            Content::Overlay(overlay, images) => {
+                let mut raster = overlay.canvas(bit_depth);
+                let mut canvas_color = color;
+                for (source, &offset) in images.into_iter().zip(&overlay.offsets) {
+                    // How the parts are oriented is not up to the caller.
+                    let image = self.render::<T>(source, None, bit_depth, true)?;
+                    canvas_color.get_or_insert(image.color);
+                    let premultiplied = image.premultiplied;
+                    overlay::draw(&mut raster, &image.raster, offset, premultiplied, bit_depth);
                 }
-                &&Property::Rotate(turns) => raster.rotate(turns),
-                &&Property::Mirror(horizontal) => raster.mirror(horizontal),
-                _ => raster,
-            };
+                let color = color::resolve(canvas_color, None);
+                Rendered { raster, color, premultiplied: false }
+            }
+        };
+        if transform {
+            image.raster = apply(image.raster, &decoded.transforms)?;
         }
-        Ok(raster)
+        if let Some(alpha) = decoded.alpha {
+            let alpha = self.render_alpha(*alpha, bit_depth, transform)?;
+            image.raster = image.raster.with_alpha(&alpha);
+            image.premultiplied = decoded.premultiplied;
+        }
+        Ok(image)
     }
 
-    /// Decodes an item of any supported type.
-    fn decode_item<'m>(&'m self, item: &'m Item, nesting: u32) -> Result<Coded<'m>> {
-        let mut coded = match &item.kind {
-            b"hvc1" => Coded { frame: self.decode_coded(item)?, transforms: Vec::new() },
-            b"grid" => Coded { frame: self.decode_grid(item)?, transforms: Vec::new() },
+    /// Turns the luma plane of an alpha image into a one-channel image.
+    fn render_alpha<T: Sample>(
+        &self,
+        decoded: Decoded,
+        bit_depth: u32,
+        transform: bool,
+    ) -> Result<Raster<T>> {
+        let raster = match decoded.content {
+            Content::Frame(frame) => Raster {
+                width: frame.width,
+                height: frame.height,
+                channels: 1,
+                data: color::luma(&frame, bit_depth),
+            },
+            Content::Identity(source) => self.render_alpha(*source, bit_depth, transform)?,
+            Content::Overlay(..) => return Err(Error::Unsupported("overlay as alpha plane")),
+        };
+        if transform {
+            apply(raster, &decoded.transforms)
+        } else {
+            Ok(raster)
+        }
+    }
+
+    /// Decodes an item of any supported type, with its alpha plane unless it
+    /// is one itself.
+    fn decode_item<'m>(
+        &'m self,
+        item: &'m Item,
+        is_alpha: bool,
+        nesting: u32,
+    ) -> Result<Decoded<'m>> {
+        if nesting > MAX_NESTING {
+            return Err(Error::Unsupported("deeply nested images"));
+        }
+        let inputs = self.meta.references_from(item.id, b"dimg");
+        let content = match &item.kind {
+            b"hvc1" => Content::Frame(self.decode_coded(item)?),
+            b"grid" => Content::Frame(self.decode_grid(item)?),
             b"iden" => {
-                if nesting >= MAX_NESTING {
-                    return Err(Error::Unsupported("deeply nested images"));
-                }
-                let &[source] = self.meta.references_from(item.id, b"dimg") else {
+                let &[source] = inputs else {
                     return Err(Error::Invalid("identity image without exactly one source"));
                 };
-                self.decode_item(self.meta.item(source)?, nesting + 1)?
+                let source = self.decode_item(self.meta.item(source)?, is_alpha, nesting + 1)?;
+                Content::Identity(Box::new(source))
             }
-            b"iovl" => return Err(Error::Unsupported("overlay images")),
+            b"iovl" => {
+                let overlay = self.overlay(item)?;
+                let pixels = overlay.width.checked_mul(overlay.height);
+                let pixels = pixels.filter(|&n| n <= self.options.max_pixels);
+                self.spend(pixels.ok_or(Error::TooLarge)?)?;
+                let images = inputs
+                    .iter()
+                    .map(|&id| self.decode_item(self.meta.item(id)?, is_alpha, nesting + 1))
+                    .collect::<Result<_>>()?;
+                Content::Overlay(overlay, images)
+            }
             _ => return Err(Error::Unsupported("image codec other than HEVC")),
         };
         self.meta.check_essential(item)?;
-        coded.transforms.extend(self.meta.properties_of(item).filter(|p| {
-            matches!(p, Property::Crop(_) | Property::Rotate(_) | Property::Mirror(_))
-        }));
-        Ok(coded)
+        let mut color = None;
+        let mut transforms = Vec::new();
+        for property in self.meta.properties_of(item) {
+            match property {
+                Property::Color(c) => color = Some(*c),
+                Property::Crop(_) | Property::Rotate(_) | Property::Mirror(_) => {
+                    transforms.push(property);
+                }
+                _ => {}
+            }
+        }
+        if color.is_none() && &item.kind == b"grid" {
+            let tile = inputs.first().and_then(|&id| self.meta.item(id).ok());
+            color = tile.and_then(|tile| {
+                self.meta.properties_of(tile).find_map(|p| match p {
+                    Property::Color(c) => Some(*c),
+                    _ => None,
+                })
+            });
+        }
+        let mut alpha = None;
+        let mut premultiplied = false;
+        if let Some(plane) = self.alpha_item(item.id).filter(|_| !is_alpha) {
+            alpha = Some(Box::new(self.decode_item(plane, true, nesting + 1)?));
+            premultiplied = self.meta.references_from(item.id, b"prem").contains(&plane.id);
+        }
+        Ok(Decoded { content, color, transforms, alpha, premultiplied })
     }
 
     /// Decodes an `hvc1` item.
@@ -245,7 +390,17 @@ impl File<'_> {
             let length = r.uint(length_size)? as usize;
             decoder.push_nal(r.take(length)?)?;
         }
-        decoder.finish_picture()
+        let frame = decoder.finish_picture()?;
+        self.spend(frame.width * frame.height)?;
+        Ok(frame)
+    }
+
+    /// Takes the pixels of an image off the budget.
+    fn spend(&self, pixels: usize) -> Result<()> {
+        // Tiny images count for more, as each one takes some effort.
+        let left = self.budget.get().checked_sub(pixels.max(1 << 12));
+        self.budget.set(left.ok_or(Error::TooLarge)?);
+        Ok(())
     }
 
     /// Decodes the tiles of a `grid` item into one frame.
@@ -331,6 +486,21 @@ impl File<'_> {
         }
         canvas.ok_or(Error::Invalid("grid without tiles"))
     }
+}
+
+fn apply<T: Sample>(mut raster: Raster<T>, transforms: &[&Property]) -> Result<Raster<T>> {
+    for property in transforms {
+        raster = match property {
+            Property::Crop(crop) => {
+                let area = raster::crop_area(crop, raster.width, raster.height)?;
+                raster.crop(area)
+            }
+            &&Property::Rotate(turns) => raster.rotate(turns),
+            &&Property::Mirror(horizontal) => raster.mirror(horizontal),
+            _ => raster,
+        };
+    }
+    Ok(raster)
 }
 
 /// A copy of everything but the samples of a frame.

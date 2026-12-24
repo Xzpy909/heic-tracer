@@ -109,6 +109,28 @@ def heic_samples():
     save_heic("alpha", file.write(item))
 
 
+def overlay_sample():
+    full = (mux.nclx(1, 13, 6, 1), False)
+    file = mux.Heif()
+
+    def add(filters, pix_fmt, w, h, *properties):
+        config, data = mux.hevc_item(encode(filters, pix_fmt, "crf=16"))
+        return file.add(b"hvc1", data, [(config, True), (mux.ispe(w, h), False), *properties])
+
+    left = add("scale=48:40", "yuv420p", 48, 40, full)
+    # A different matrix than the others, and a rotation of its own.
+    turned = add("scale=40:24", "yuv420p", 40, 24, (mux.nclx(1, 1, 1, 0), False), (mux.irot(1), True))
+    faded = add("scale=32:32", "yuv420p", 32, 32, full)
+    alpha = add("scale=32:32,negate", "gray", 32, 32, (mux.aux_alpha(), True))
+    file.ref(b"auxl", alpha, [faded])
+    parts = [(left, -5, -3), (turned, 50, 10), (faded, 30, 20)]
+    fill = (0xFFFF, 0x8080, 0, 0xFFFF)
+    item = file.overlay(fill, 80, 64, parts, [full, (mux.imir(1), True)])
+    tiff = b"MM\0\x2a\0\0\0\x08\0\1\1\x12\0\3\0\0\0\1\0\6\0\0\0\0\0\0"
+    file.exif(tiff, item)
+    save_heic("overlay", file.write(item))
+
+
 def hevc_samples(stress):
     streams = {
         "c1_420": ("yuv420p", "crf=20"),
@@ -142,4 +164,5 @@ def hevc_samples(stress):
 
 if __name__ == "__main__":
     heic_samples()
+    overlay_sample()
     hevc_samples(sys.argv[1])

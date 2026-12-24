@@ -141,9 +141,6 @@ pub(crate) fn to_rgb<T: Sample>(
     upsampling: Upsampling,
 ) -> Result<Vec<T>> {
     let input = frame.bit_depth_luma;
-    if output > input.max(8) {
-        return Err(Error::Invalid("bit depth"));
-    }
     let max = (1i32 << output) - 1;
     let round = 1 << (SHIFT - 1);
     let finish = |v: i32| T::from_u16((v >> SHIFT).clamp(0, max) as u16);

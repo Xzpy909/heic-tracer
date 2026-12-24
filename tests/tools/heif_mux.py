@@ -86,6 +86,19 @@ class Heif:
         self.ref(b"dimg", item, tiles)
         return item
 
+    def overlay(self, fill, w, h, parts, properties):
+        """`parts` holds an item and its position for each image, bottom first."""
+        data = struct.pack(">BB4HHH", 0, 0, *fill, w, h)
+        data += b"".join(struct.pack(">hh", x, y) for _, x, y in parts)
+        item = self.add(b"iovl", data, [(ispe(w, h), False)] + properties, True)
+        self.ref(b"dimg", item, [part[0] for part in parts])
+        return item
+
+    def exif(self, tiff, image):
+        marker = b"Exif\0\0"
+        item = self.add(b"Exif", struct.pack(">I", len(marker)) + marker + tiff, [])
+        self.ref(b"cdsc", item, [image])
+
     def write(self, primary):
         pool = []
         assoc = b""
