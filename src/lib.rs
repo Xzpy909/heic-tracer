@@ -109,3 +109,12 @@ pub fn decode_with(file: &[u8], options: &Options) -> Result<Image> {
 pub fn read_info(file: &[u8]) -> Result<ImageInfo> {
     heif::read_info(file)
 }
+
+/// Reads the Exif data of the primary image, if the file has any.
+///
+/// The result starts with the TIFF header (`II` or `MM`), as Exif parsers
+/// expect it. Do not apply its orientation tag to a decoded image: HEIC files
+/// store rotation separately, and [`decode`] has already applied it.
+pub fn read_exif(file: &[u8]) -> Result<Option<Vec<u8>>> {
+    heif::read_exif(file)
+}

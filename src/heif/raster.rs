@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 
 pub(crate) trait Sample: Copy + Default {
     fn from_u16(v: u16) -> Self;
+    fn to_u16(self) -> u16;
 }
 
 impl Sample for u8 {
@@ -12,12 +13,22 @@ impl Sample for u8 {
     fn from_u16(v: u16) -> u8 {
         v as u8
     }
+
+    #[inline]
+    fn to_u16(self) -> u16 {
+        self as u16
+    }
 }
 
 impl Sample for u16 {
     #[inline]
     fn from_u16(v: u16) -> u16 {
         v
+    }
+
+    #[inline]
+    fn to_u16(self) -> u16 {
+        self
     }
 }
 
@@ -106,18 +117,18 @@ impl<T: Sample> Raster<T> {
         }
     }
 
-    /// Adds a one-channel image as the last channel, scaling it to fit by
+    /// Makes a one-channel image the alpha channel, in place of an existing
+    /// one, scaling it to fit by
     /// repeating pixels if its size differs.
     pub fn with_alpha(self, alpha: &Raster<T>) -> Raster<T> {
-        let n = self.channels;
-        let mut data = Vec::with_capacity(self.width * self.height * (n + 1));
-        for (i, pixel) in self.data.chunks_exact(n).enumerate() {
+        let mut data = Vec::with_capacity(self.width * self.height * 4);
+        for (i, pixel) in self.data.chunks_exact(self.channels).enumerate() {
             let x = i % self.width * alpha.width / self.width;
             let y = i / self.width * alpha.height / self.height;
-            data.extend_from_slice(pixel);
+            data.extend_from_slice(&pixel[..3]);
             data.push(alpha.data[y * alpha.width + x]);
         }
-        Raster { channels: n + 1, data, ..self }
+        Raster { channels: 4, data, ..self }
     }
 }
 
