@@ -91,67 +91,86 @@ fn luma_edge(
     max: i32,
     keep: [bool; 2],
 ) {
-    let p =
-        |data: &[u16], line: usize, i: usize| data[start + line * along - (i + 1) * across] as i32;
-    let q = |data: &[u16], line: usize, i: usize| data[start + line * along + i * across] as i32;
-    let second = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
+    // Samples by line, from p3 over p0 and q0 to q3.
+    let mut samples = [[0u16; 8]; 4];
+    let vertical = across == 1;
+    let data = &mut data[start - 4 * across..];
+    if vertical {
+        for (line, samples) in samples.iter_mut().enumerate() {
+            samples.copy_from_slice(&data[line * along..][..8]);
+        }
+    } else {
+        for i in 0..8 {
+            let row = &data[i * across..][..4];
+            (0..4).for_each(|line| samples[line][i] = row[line]);
+        }
+    }
+    let bend = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
+    let bends = |s: &[i32; 8]| (bend(s[1], s[2], s[3]), bend(s[6], s[5], s[4]));
 
-    let dp0 = second(p(data, 0, 2), p(data, 0, 1), p(data, 0, 0));
-    let dp3 = second(p(data, 3, 2), p(data, 3, 1), p(data, 3, 0));
-    let dq0 = second(q(data, 0, 2), q(data, 0, 1), q(data, 0, 0));
-    let dq3 = second(q(data, 3, 2), q(data, 3, 1), q(data, 3, 0));
+    let (line0, line3) = (samples[0].map(i32::from), samples[3].map(i32::from));
+    let ((dp0, dq0), (dp3, dq3)) = (bends(&line0), bends(&line3));
     if dp0 + dq0 + dp3 + dq3 >= beta {
         return;
     }
-    let is_strong = |line: usize, d: i32| {
-        let (p0, q0) = (p(data, line, 0), q(data, line, 0));
+    let is_strong = |s: &[i32; 8], d: i32| {
         2 * d < beta >> 2
-            && (p(data, line, 3) - p0).abs() + (q0 - q(data, line, 3)).abs() < beta >> 3
-            && (p0 - q0).abs() < (5 * tc + 1) >> 1
+            && (s[0] - s[3]).abs() + (s[4] - s[7]).abs() < beta >> 3
+            && (s[3] - s[4]).abs() < (5 * tc + 1) >> 1
     };
-    let strong = is_strong(0, dp0 + dq0) && is_strong(3, dp3 + dq3);
+    let strong = is_strong(&line0, dp0 + dq0) && is_strong(&line3, dp3 + dq3);
     let side_threshold = (beta + (beta >> 1)) >> 3;
     let modify_p1 = dp0 + dp3 < side_threshold;
     let modify_q1 = dq0 + dq3 < side_threshold;
 
-    for line in 0..4 {
-        let [p0, p1, p2, p3] = std::array::from_fn(|i| p(data, line, i));
-        let [q0, q1, q2, q3] = std::array::from_fn(|i| q(data, line, i));
-        let at = start + line * along;
-        let mut set_p = |i: usize, v: i32| {
-            if !keep[0] {
-                data[at - (i + 1) * across] = v as u16;
-            }
-        };
+    for samples in &mut samples {
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = samples.map(i32::from);
+        // New values from p2 to q2.
+        let mut new = [p2, p1, p0, q0, q1, q2];
         if strong {
             let limit = |v: i32, old: i32| v.clamp(old - 2 * tc, old + 2 * tc);
-            set_p(0, limit((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0));
-            set_p(1, limit((p2 + p1 + p0 + q0 + 2) >> 2, p1));
-            set_p(2, limit((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2));
-            if !keep[1] {
-                data[at] = limit((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0) as u16;
-                data[at + across] = limit((p0 + q0 + q1 + q2 + 2) >> 2, q1) as u16;
-                data[at + 2 * across] = limit((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2) as u16;
+            new = [
+                limit((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2),
+                limit((p2 + p1 + p0 + q0 + 2) >> 2, p1),
+                limit((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0),
+                limit((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0),
+                limit((p0 + q0 + q1 + q2 + 2) >> 2, q1),
+                limit((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2),
+            ];
+        } else {
+            let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+            if delta.abs() >= tc * 10 {
+                continue;
             }
-            continue;
-        }
-        let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
-        if delta.abs() >= tc * 10 {
-            continue;
-        }
-        let delta = delta.clamp(-tc, tc);
-        let half = tc >> 1;
-        set_p(0, (p0 + delta).clamp(0, max));
-        if modify_p1 {
-            let d = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-half, half);
-            set_p(1, (p1 + d).clamp(0, max));
-        }
-        if !keep[1] {
-            data[at] = (q0 - delta).clamp(0, max) as u16;
+            let delta = delta.clamp(-tc, tc);
+            let half = tc >> 1;
+            if modify_p1 {
+                let d = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).clamp(-half, half);
+                new[1] = (p1 + d).clamp(0, max);
+            }
+            new[2] = (p0 + delta).clamp(0, max);
+            new[3] = (q0 - delta).clamp(0, max);
             if modify_q1 {
                 let d = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).clamp(-half, half);
-                data[at + across] = (q1 + d).clamp(0, max) as u16;
+                new[4] = (q1 + d).clamp(0, max);
             }
+        }
+        let new = new.map(|v| v as u16);
+        if !keep[0] {
+            samples[1..4].copy_from_slice(&new[..3]);
+        }
+        if !keep[1] {
+            samples[4..7].copy_from_slice(&new[3..]);
+        }
+    }
+    if vertical {
+        for (line, samples) in samples.iter().enumerate() {
+            data[line * along..][..8].copy_from_slice(samples);
+        }
+    } else {
+        for i in 1..7 {
+            let row = &mut data[i * across..][..4];
+            (0..4).for_each(|line| row[line] = samples[line][i]);
         }
     }
 }

@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::heif::Sample;
 use crate::hevc::{ChromaFormat, Frame};
+use crate::parallel;
 
 /// Colour description by the code points of ITU-T H.273 (CICP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +114,7 @@ enum Siting {
     Second,
 }
 
-/// The two chroma samples around luma position `i` and the weight of the
+/// The two chroma samples around luma row `i` and the weight of the
 /// second one in quarters.
 fn neighbours(i: usize, count: usize, siting: Siting, mode: Upsampling) -> (usize, usize, u32) {
     let c = i / 2;
@@ -133,27 +134,160 @@ fn neighbours(i: usize, count: usize, siting: Siting, mode: Upsampling) -> (usiz
     (first.unwrap_or(0).min(count - 1), second, weight)
 }
 
+/// Pixels converted at a time, few enough to keep everything in registers
+/// and the first level cache.
+const BLOCK: usize = 32;
+
+/// Converts rows to interleaved RGB. Chroma samples are full size and have
+/// `CHROMA_FRACTION` fractional bits, with the offset removed.
+struct RowConverter<'a> {
+    matrix: &'a Matrix,
+    /// Luma, Cr to red, Cb to green, Cr to green and Cb to blue, if they and
+    /// all samples fit into 16 bits.
+    ///
+    /// Products of 16-bit numbers are much faster without SSE4.1, which cannot
+    /// be taken for granted on x86-64. The compiler only sees that it may use
+    /// them if factors come from memory, hence one for each sample.
+    narrow: Option<Box<[[i16; BLOCK]; 5]>>,
+    /// Largest output value.
+    max: i16,
+}
+
+impl RowConverter<'_> {
+    fn new(matrix: &Matrix, input: u32, output: u32) -> RowConverter<'_> {
+        let m = matrix;
+        let factors = [m.luma, m.cr_to_r, m.cb_to_g, m.cr_to_g, m.cb_to_b];
+        let fits =
+            input + CHROMA_FRACTION < 16 && factors.iter().all(|&f| i16::try_from(f).is_ok());
+        let narrow = fits.then(|| Box::new(factors.map(|f| [f as i16; BLOCK])));
+        RowConverter { matrix, narrow, max: ((1u32 << output) - 1) as i16 }
+    }
+
+    fn convert<T: Sample>(&self, luma: &[u16], [cb, cr]: [&[i16]; 2], out: &mut [T]) {
+        let blocks = luma.chunks(BLOCK).zip(cb.chunks(BLOCK)).zip(cr.chunks(BLOCK));
+        for (((y, cb), cr), out) in blocks.zip(out.chunks_mut(3 * BLOCK)) {
+            let (y, cb, cr) = (block(y), block(cb), block(cr));
+            let rgb = match &self.narrow {
+                Some(factors) => self.narrow_block(factors, &y, &cb, &cr),
+                None => self.wide_block(&y, &cb, &cr),
+            };
+            for (i, d) in out.chunks_exact_mut(3).enumerate().take(BLOCK) {
+                d.copy_from_slice(&[rgb[0][i], rgb[1][i], rgb[2][i]]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn finish<T: Sample>(&self, v: i32) -> T {
+        let v = (v + (1 << (SHIFT - 1))) >> SHIFT;
+        // Clamping to 16 bits first is one instruction for the CPU.
+        let v = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        T::from_u16(v.clamp(0, self.max) as u16)
+    }
+
+    fn narrow_block<T: Sample>(
+        &self,
+        factors: &[[i16; BLOCK]; 5],
+        y: &[u16; BLOCK],
+        cb: &[i16; BLOCK],
+        cr: &[i16; BLOCK],
+    ) -> [[T; BLOCK]; 3] {
+        let offset = self.matrix.luma_offset as i16;
+        let y = y.map(|y| (y as i16).wrapping_sub(offset) << CHROMA_FRACTION);
+        let mut rgb = [[T::default(); BLOCK]; 3];
+        let times = |a: i16, b: i16| a as i32 * b as i32;
+        let [luma, cr_to_r, cb_to_g, cr_to_g, cb_to_b] = factors;
+        for i in 0..BLOCK {
+            rgb[0][i] = self.finish(times(y[i], luma[i]) + times(cr[i], cr_to_r[i]));
+        }
+        for i in 0..BLOCK {
+            let v = times(y[i], luma[i]) + times(cb[i], cb_to_g[i]);
+            rgb[1][i] = self.finish(v + times(cr[i], cr_to_g[i]));
+        }
+        for i in 0..BLOCK {
+            rgb[2][i] = self.finish(times(y[i], luma[i]) + times(cb[i], cb_to_b[i]));
+        }
+        rgb
+    }
+
+    fn wide_block<T: Sample>(
+        &self,
+        y: &[u16; BLOCK],
+        cb: &[i16; BLOCK],
+        cr: &[i16; BLOCK],
+    ) -> [[T; BLOCK]; 3] {
+        let m = self.matrix;
+        let mut rgb = [[T::default(); BLOCK]; 3];
+        for i in 0..BLOCK {
+            let l = ((y[i] as i32 - m.luma_offset) * m.luma) << CHROMA_FRACTION;
+            let (cb, cr) = (cb[i] as i32, cr[i] as i32);
+            rgb[0][i] = self.finish(l + cr * m.cr_to_r);
+            rgb[1][i] = self.finish(l + cb * m.cb_to_g + cr * m.cr_to_g);
+            rgb[2][i] = self.finish(l + cb * m.cb_to_b);
+        }
+        rgb
+    }
+}
+
+/// The samples of a block, filled up with zeros at the end of a row. A fixed
+/// size lets the compiler use vector instructions throughout.
+#[inline(always)]
+fn block<T: Copy + Default>(samples: &[T]) -> [T; BLOCK] {
+    match samples.try_into() {
+        Ok(block) => block,
+        Err(_) => std::array::from_fn(|i| samples.get(i).copied().unwrap_or_default()),
+    }
+}
+
+/// Scales a row of chroma samples in quarters up to full width, in
+/// sixteenths and without the offset. `padded` has one more sample at either
+/// end.
+fn upsample_row(padded: &[u16], offset: i32, siting: Siting, mode: Upsampling, out: &mut [i16]) {
+    // Position of the first of two samples from the left one of the pair on,
+    // and the weight of the second in quarters.
+    let (even, odd) = match (mode, siting) {
+        (Upsampling::Nearest, _) => ((1, 0), (1, 0)),
+        (_, Siting::First) => ((1, 0), (1, 2)),
+        (_, Siting::Centre) => ((0, 3), (1, 1)),
+        (_, Siting::Second) => ((0, 2), (1, 0)),
+    };
+    // Results fit into 16 bits, even if steps on the way wrap around.
+    let mix = |w: &[u16], (first, weight): (usize, u16)| {
+        let sum = w[first].wrapping_mul(4 - weight).wrapping_add(w[first + 1].wrapping_mul(weight));
+        sum.wrapping_sub(offset as u16) as i16
+    };
+    for (d, w) in out.chunks_exact_mut(2).zip(padded.windows(3)) {
+        d[0] = mix(w, even);
+        d[1] = mix(w, odd);
+    }
+    if out.len() % 2 == 1 {
+        let last = out.len() - 1;
+        out[last] = mix(&padded[last / 2..], even);
+    }
+}
+
 /// Converts a frame to interleaved RGB samples of `output` bits.
 pub(crate) fn to_rgb<T: Sample>(
     frame: &Frame,
     color: &ColorInfo,
     output: u32,
     upsampling: Upsampling,
+    threads: usize,
 ) -> Result<Vec<T>> {
     let input = frame.bit_depth_luma;
     let max = (1i32 << output) - 1;
-    let round = 1 << (SHIFT - 1);
-    let finish = |v: i32| T::from_u16((v >> SHIFT).clamp(0, max) as u16);
-
     let weights = luma_weights(color)?;
     let matrix = Matrix::new(weights.unwrap_or((0.299, 0.114)), color.full_range, input, output);
-    let luma_of =
-        |y: u16| (((y as i32 - matrix.luma_offset) * matrix.luma) << CHROMA_FRACTION) + round;
-    let mut out = Vec::with_capacity(frame.width * frame.height * 3);
+    let gray = |y: u16| {
+        let v = (y as i32 - matrix.luma_offset) * matrix.luma + (1 << (FRACTION - 1));
+        T::from_u16((v >> FRACTION).clamp(0, max) as u16)
+    };
+    let width = frame.width;
+    let mut out = vec![T::default(); width * frame.height * 3];
 
     if frame.chroma == ChromaFormat::Monochrome {
-        for &y in &frame.planes[0].data {
-            out.extend([finish(luma_of(y)); 3]);
+        for (d, &y) in out.chunks_exact_mut(3).zip(&frame.planes[0].data) {
+            d.fill(gray(y));
         }
         return Ok(out);
     }
@@ -167,8 +301,9 @@ pub(crate) fn to_rgb<T: Sample>(
         if frame.chroma != ChromaFormat::Yuv444 {
             return Err(Error::Invalid("RGB planes with subsampling"));
         }
-        for ((&g, &b), &r) in luma.data.iter().zip(&cb.data).zip(&cr.data) {
-            out.extend([r, g, b].map(|v| finish(luma_of(v))));
+        let samples = luma.data.iter().zip(&cb.data).zip(&cr.data);
+        for (d, ((&g, &b), &r)) in out.chunks_exact_mut(3).zip(samples) {
+            d.copy_from_slice(&[r, g, b].map(gray));
         }
         return Ok(out);
     }
@@ -182,39 +317,37 @@ pub(crate) fn to_rgb<T: Sample>(
         (ChromaFormat::Yuv420, 5) => (Siting::Centre, Siting::Second),
         _ => (Siting::First, Siting::Centre),
     };
-    // Chroma rows after vertical interpolation, in quarters.
-    let mut rows = [vec![0u32; cb.width], vec![0u32; cb.width]];
-    let columns: Vec<_> = match sx {
-        1 => Vec::new(),
-        _ => (0..frame.width).map(|x| neighbours(x, cb.width, horizontal, upsampling)).collect(),
-    };
-    for (y, luma_row) in luma.data.chunks_exact(luma.width).enumerate() {
-        let (first, second, weight) =
-            if sy == 1 { (y, y, 0) } else { neighbours(y, cb.height, vertical, upsampling) };
-        for (row, plane) in rows.iter_mut().zip([cb, cr]) {
-            let a = &plane.data[first * plane.width..][..plane.width];
-            let b = &plane.data[second * plane.width..][..plane.width];
-            for ((d, &a), &b) in row.iter_mut().zip(a).zip(b) {
-                *d = a as u32 * (4 - weight) + b as u32 * weight;
-            }
-        }
-        for (x, &y) in luma_row.iter().enumerate() {
-            let [cb, cr] = std::array::from_fn(|c| {
-                let row = &rows[c];
-                let v = match columns.get(x) {
-                    None => row[x] * 4,
-                    Some(&(first, second, weight)) => {
-                        row[first] * (4 - weight) + row[second] * weight
+    let converter = RowConverter::new(&matrix, input, output);
+    parallel::rows(threads, &mut out, width * 3, |rows, band| {
+        // A chroma row after vertical interpolation, in quarters, then both
+        // rows in full width.
+        let mut narrow = vec![0u16; cb.width + 2];
+        let mut wide = [vec![0i16; width], vec![0i16; width]];
+        for (y, out) in rows.zip(band.chunks_exact_mut(width * 3)) {
+            let (first, second, weight) =
+                if sy == 1 { (y, y, 0) } else { neighbours(y, cb.height, vertical, upsampling) };
+            for (wide, plane) in wide.iter_mut().zip([cb, cr]) {
+                let n = plane.width;
+                let a = &plane.data[first * n..][..n];
+                let b = &plane.data[second * n..][..n];
+                let weight = weight as u16;
+                for ((d, &a), &b) in narrow[1..=n].iter_mut().zip(a).zip(b) {
+                    *d = a * (4 - weight) + b * weight;
+                }
+                if sx == 1 {
+                    for (d, &v) in wide.iter_mut().zip(&narrow[1..]) {
+                        *d = (v as i32 * 4 - matrix.chroma_offset) as i16;
                     }
-                };
-                v as i32 - matrix.chroma_offset
-            });
-            let l = luma_of(y);
-            out.push(finish(l + cr * matrix.cr_to_r));
-            out.push(finish(l + cb * matrix.cb_to_g + cr * matrix.cr_to_g));
-            out.push(finish(l + cb * matrix.cb_to_b));
+                } else {
+                    narrow[0] = narrow[1];
+                    narrow[n + 1] = narrow[n];
+                    upsample_row(&narrow, matrix.chroma_offset, horizontal, upsampling, wide);
+                }
+            }
+            let luma = &luma.data[y * width..][..width];
+            converter.convert(luma, [&wide[0], &wide[1]], out);
         }
-    }
+    });
     Ok(out)
 }
 
@@ -266,7 +399,8 @@ mod tests {
                             (seed >> 16) as u16 & max as u16
                         });
                         let f = frame(ChromaFormat::Yuv444, bits, 1, &[&[y], &[cb], &[cr]]);
-                        let rgb: Vec<u16> = to_rgb(&f, &color, bits, Upsampling::Bilinear).unwrap();
+                        let rgb: Vec<u16> =
+                            to_rgb(&f, &color, bits, Upsampling::Bilinear, 1).unwrap();
                         let unit = (1 << (bits - 8)) as f64;
                         let (l, c, o) = if full_range {
                             (max as f64, max as f64, 0.0)
@@ -299,7 +433,7 @@ mod tests {
     fn identity_matrix_swaps_planes() {
         let f = frame(ChromaFormat::Yuv444, 8, 1, &[&[20], &[30], &[10]]);
         let color = ColorInfo { matrix: 0, full_range: true, ..ColorInfo::DEFAULT };
-        assert_eq!(to_rgb::<u8>(&f, &color, 8, Upsampling::Bilinear), Ok(vec![10, 20, 30]));
+        assert_eq!(to_rgb::<u8>(&f, &color, 8, Upsampling::Bilinear, 1), Ok(vec![10, 20, 30]));
     }
 
     #[test]
@@ -312,5 +446,24 @@ mod tests {
         assert_eq!(at(1, Siting::First), (0, 1, 2));
         assert_eq!(at(2, Siting::Second), (0, 1, 2));
         assert_eq!(neighbours(5, 3, Siting::First, Upsampling::Nearest), (2, 2, 0));
+    }
+
+    #[test]
+    fn row_upsampling_agrees_with_neighbours() {
+        let row = [100u16, 200, 50, 90];
+        let padded = [100u16, 100, 200, 50, 90, 90];
+        for mode in [Upsampling::Bilinear, Upsampling::Nearest] {
+            for siting in [Siting::First, Siting::Centre, Siting::Second] {
+                for width in [7, 8] {
+                    let mut out = [0i16; 8];
+                    upsample_row(&padded, 77, siting, mode, &mut out[..width]);
+                    for (i, &v) in out[..width].iter().enumerate() {
+                        let (a, b, weight) = neighbours(i, 4, siting, mode);
+                        let sum = row[a] as u32 * (4 - weight) + row[b] as u32 * weight;
+                        assert_eq!(v as i32, sum as i32 - 77);
+                    }
+                }
+            }
+        }
     }
 }

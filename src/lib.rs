@@ -15,6 +15,7 @@ mod color;
 mod error;
 mod heif;
 pub mod hevc;
+mod parallel;
 
 pub use color::{ColorInfo, Upsampling};
 pub use error::{Error, Result};
@@ -34,6 +35,10 @@ pub struct Options {
     pub apply_transforms: bool,
     /// How to scale up the chroma planes.
     pub upsampling: Upsampling,
+    /// Largest number of threads to use, by default one per CPU core. Use 1
+    /// if the program already decodes several files at once. The result does
+    /// not depend on it.
+    pub threads: usize,
 }
 
 impl Default for Options {
@@ -43,6 +48,7 @@ impl Default for Options {
             eight_bit: false,
             apply_transforms: true,
             upsampling: Upsampling::default(),
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
     }
 }

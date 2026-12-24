@@ -2,8 +2,9 @@
 
 use super::boxes::CleanAperture;
 use crate::error::{Error, Result};
+use crate::parallel;
 
-pub(crate) trait Sample: Copy + Default {
+pub(crate) trait Sample: Copy + Default + Send + Sync {
     fn from_u16(v: u16) -> Self;
     fn to_u16(self) -> u16;
 }
@@ -74,52 +75,80 @@ impl<T: Sample> Raster<T> {
     /// Builds an image whose pixel (x, y) is the source pixel `from(x, y)`.
     fn remap(
         &self,
+        threads: usize,
         width: usize,
         height: usize,
-        from: impl Fn(usize, usize) -> (usize, usize),
+        from: impl Fn(usize, usize) -> (usize, usize) + Sync,
     ) -> Raster<T> {
-        let n = self.channels;
-        let mut data = Vec::with_capacity(width * height * n);
-        for y in 0..height {
-            for x in 0..width {
-                let (sx, sy) = from(x, y);
-                data.extend_from_slice(&self.data[(sy * self.width + sx) * n..][..n]);
-            }
+        match self.channels {
+            1 => self.remap_pixels::<1>(threads, width, height, from),
+            3 => self.remap_pixels::<3>(threads, width, height, from),
+            _ => self.remap_pixels::<4>(threads, width, height, from),
         }
-        Raster { width, height, channels: n, data }
     }
 
-    pub fn crop(self, (left, top, width, height): (usize, usize, usize, usize)) -> Raster<T> {
+    fn remap_pixels<const N: usize>(
+        &self,
+        threads: usize,
+        width: usize,
+        height: usize,
+        from: impl Fn(usize, usize) -> (usize, usize) + Sync,
+    ) -> Raster<T> {
+        /// Neighbours in a column are far apart in memory, so quarter turns
+        /// go through the image in squares of this size.
+        const SQUARE: usize = 32;
+        let mut data = vec![T::default(); width * height * N];
+        parallel::rows(threads, &mut data, width * N, |rows, band| {
+            for (top, strip) in rows.step_by(SQUARE).zip(band.chunks_mut(SQUARE * width * N)) {
+                for left in (0..width).step_by(SQUARE) {
+                    let right = (left + SQUARE).min(width);
+                    for (y, row) in strip.chunks_exact_mut(width * N).enumerate() {
+                        let pixels = row[left * N..right * N].chunks_exact_mut(N);
+                        for (x, d) in (left..right).zip(pixels) {
+                            let (sx, sy) = from(x, top + y);
+                            d.copy_from_slice(&self.data[(sy * self.width + sx) * N..][..N]);
+                        }
+                    }
+                }
+            }
+        });
+        Raster { width, height, channels: N, data }
+    }
+
+    pub fn crop(
+        self,
+        threads: usize,
+        (left, top, width, height): (usize, usize, usize, usize),
+    ) -> Raster<T> {
         if (width, height) == (self.width, self.height) {
             return self;
         }
-        self.remap(width, height, |x, y| (left + x, top + y))
+        self.remap(threads, width, height, |x, y| (left + x, top + y))
     }
 
     /// Rotates by quarter turns anticlockwise.
-    pub fn rotate(self, turns: u8) -> Raster<T> {
+    pub fn rotate(self, threads: usize, turns: u8) -> Raster<T> {
         let (w, h) = (self.width, self.height);
         match turns & 3 {
             0 => self,
-            1 => self.remap(h, w, |x, y| (w - 1 - y, x)),
-            2 => self.remap(w, h, |x, y| (w - 1 - x, h - 1 - y)),
-            _ => self.remap(h, w, |x, y| (y, h - 1 - x)),
+            1 => self.remap(threads, h, w, |x, y| (w - 1 - y, x)),
+            2 => self.remap(threads, w, h, |x, y| (w - 1 - x, h - 1 - y)),
+            _ => self.remap(threads, h, w, |x, y| (y, h - 1 - x)),
         }
     }
 
     /// Mirrors left to right if `horizontal`, else top to bottom.
-    pub fn mirror(self, horizontal: bool) -> Raster<T> {
+    pub fn mirror(self, threads: usize, horizontal: bool) -> Raster<T> {
         let (w, h) = (self.width, self.height);
         if horizontal {
-            self.remap(w, h, |x, y| (w - 1 - x, y))
+            self.remap(threads, w, h, |x, y| (w - 1 - x, y))
         } else {
-            self.remap(w, h, |x, y| (x, h - 1 - y))
+            self.remap(threads, w, h, |x, y| (x, h - 1 - y))
         }
     }
 
     /// Makes a one-channel image the alpha channel, in place of an existing
-    /// one, scaling it to fit by
-    /// repeating pixels if its size differs.
+    /// one, scaling it to fit by repeating pixels if its size differs.
     pub fn with_alpha(self, alpha: &Raster<T>) -> Raster<T> {
         let mut data = Vec::with_capacity(self.width * self.height * 4);
         for (i, pixel) in self.data.chunks_exact(self.channels).enumerate() {
@@ -146,12 +175,12 @@ mod tests {
 
     #[test]
     fn transformations() {
-        assert_eq!(rows(letters().rotate(1)), ["cf", "be", "ad"]);
-        assert_eq!(rows(letters().rotate(2)), ["fed", "cba"]);
-        assert_eq!(rows(letters().rotate(3)), ["da", "eb", "fc"]);
-        assert_eq!(rows(letters().mirror(true)), ["cba", "fed"]);
-        assert_eq!(rows(letters().mirror(false)), ["def", "abc"]);
-        assert_eq!(rows(letters().crop((1, 0, 2, 1))), ["bc"]);
+        assert_eq!(rows(letters().rotate(2, 1)), ["cf", "be", "ad"]);
+        assert_eq!(rows(letters().rotate(2, 2)), ["fed", "cba"]);
+        assert_eq!(rows(letters().rotate(2, 3)), ["da", "eb", "fc"]);
+        assert_eq!(rows(letters().mirror(2, true)), ["cba", "fed"]);
+        assert_eq!(rows(letters().mirror(2, false)), ["def", "abc"]);
+        assert_eq!(rows(letters().crop(2, (1, 0, 2, 1))), ["bc"]);
     }
 
     #[test]
