@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/heic-tracer-logo-dark.svg">
+    <img src="assets/heic-tracer-logo-light.svg" alt="heic-tracer" width="480">
+  </picture>
+</p>
+
 # heic-tracer
 
 HEIC still image decoder in pure Rust. No dependencies, no unsafe code.
