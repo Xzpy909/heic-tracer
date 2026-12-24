@@ -76,7 +76,7 @@ pub(crate) struct SliceDecoder<'a> {
     qp_delta_coded: bool,
     /// QpY of the current coding unit.
     qp: i32,
-    coeffs: [i32; 32 * 32],
+    coeffs: [i16; 32 * 32],
 }
 
 impl<'a> SliceDecoder<'a> {
@@ -716,11 +716,11 @@ impl<'a> SliceDecoder<'a> {
                 transform::inverse_dct(coeffs, log2, bit_depth, result.columns, result.rows);
             }
         }
-        let max = (1i32 << bit_depth) - 1;
+        let max = (1i16 << bit_depth) - 1;
         let data = &mut self.pic.planes[c].data[start..];
         for (row, residual) in coeffs.chunks_exact(size).enumerate() {
             for (d, &r) in data[row * stride..][..size].iter_mut().zip(residual) {
-                *d = (*d as i32 + r).clamp(0, max) as u16;
+                *d = (*d as i16).saturating_add(r).clamp(0, max) as u16;
             }
         }
         coeffs.fill(0);
@@ -744,55 +744,70 @@ impl<'a> SliceDecoder<'a> {
         let end = 4 * size + 1;
         // Samples of this component that one 4x4 luma unit covers.
         let (step_x, step_y) = (4 / sx, 4 / sy);
-        let (lx, ly) = ((x * sx) as isize, (y * sy) as isize);
-
-        // Number of leading samples that still lack a value.
-        let mut missing = 0;
-        // Whether any value has been found yet.
-        let mut found = false;
-        let mut supply = |out: &mut [u16], from: usize, to: usize, available: bool| {
-            if available {
-                if !found {
-                    let first = out[from];
-                    out[..missing].fill(first);
-                    found = true;
-                }
-            } else if found {
-                let last = out[from - 1];
-                out[from..to].fill(last);
-            } else {
-                missing = to;
-            }
+        let available = |dx: isize, dy: isize| {
+            self.available(
+                (x * sx) as isize + dx * sx as isize,
+                (y * sy) as isize + dy * sy as isize,
+            )
         };
 
-        for unit in (0..corner / step_y).rev() {
-            let top = unit * step_y;
-            let available = self.available(lx - 1, ly + (top * sy) as isize);
-            let (from, to) = (corner - top - step_y, corner - top);
-            if available {
-                for (i, d) in out[from..to].iter_mut().enumerate() {
-                    *d = data[(y + top + step_y - 1 - i) * stride + x - 1];
-                }
+        // Either all samples next to the block are available or none. What
+        // follows them below and to the right may end early, but once a unit
+        // is missing so are the ones after it.
+        let extent = size as isize;
+        let left = available(-1, 0);
+        let below =
+            (0..size / step_y).take_while(|&i| available(-1, extent + (i * step_y) as isize));
+        let below = below.count() * step_y;
+        let above = available(0, -1);
+        let right =
+            (0..size / step_x).take_while(|&i| available(extent + (i * step_x) as isize, -1));
+        let right = right.count() * step_x;
+
+        let column = |out: &mut [u16], top: usize| {
+            let samples = data[top * stride + x - 1..].iter().step_by(stride);
+            for (d, &v) in out.iter_mut().rev().zip(samples) {
+                *d = v;
             }
-            supply(out, from, to, available);
+        };
+        if below > 0 {
+            column(&mut out[size - below..size], y + size);
         }
-        let available = self.available(lx - 1, ly - 1);
-        if available {
+        if left {
+            column(&mut out[size..corner], y);
+        }
+        if available(-1, -1) {
             out[corner] = data[(y - 1) * stride + x - 1];
-        }
-        supply(out, corner, corner + 1, available);
-        for unit in 0..corner / step_x {
-            let left = unit * step_x;
-            let available = self.available(lx + (left * sx) as isize, ly - 1);
-            let (from, to) = (corner + 1 + left, corner + 1 + left + step_x);
-            if available {
-                let start = (y - 1) * stride + x + left;
-                out[from..to].copy_from_slice(&data[start..start + step_x]);
-            }
-            supply(out, from, to, available);
-        }
-        if !found {
+        } else if !left && below == 0 && !above && right == 0 {
             out[..end].fill(1 << (self.sps.bit_depth(c) - 1));
+            return;
+        } else if left {
+            out[corner] = out[corner - 1];
+        } else if below > 0 {
+            out[corner] = out[size - 1];
+        } else {
+            let first = if above { 0 } else { size };
+            out[corner] = data[(y - 1) * stride + x + first];
         }
+        // Gaps take the value of the sample before them, or of the first one
+        // that exists if there is none before.
+        if !left {
+            let v = if below > 0 { out[size - 1] } else { out[corner] };
+            out[size..corner].fill(v);
+        }
+        let v = out[size - below];
+        out[..size - below].fill(v);
+        let row = &mut out[corner..end];
+        if above {
+            row[1..=size].copy_from_slice(&data[(y - 1) * stride + x..][..size]);
+        } else {
+            let v = row[0];
+            row[1..=size].fill(v);
+        }
+        if right > 0 {
+            row[size + 1..][..right].copy_from_slice(&data[(y - 1) * stride + x + size..][..right]);
+        }
+        let v = row[size + right];
+        row[size + right + 1..].fill(v);
     }
 }

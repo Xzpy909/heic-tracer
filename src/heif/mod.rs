@@ -8,12 +8,15 @@ mod raster;
 use crate::color::{self, ColorInfo};
 use crate::error::{Error, Result};
 use crate::hevc::{Decoder, Frame, Plane};
+use crate::parallel;
 use crate::{Image, ImageInfo, Options};
 use boxes::{Item, Meta, Property, Reader};
 use overlay::Overlay;
 use raster::Raster;
 pub(crate) use raster::Sample;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Derived images may refer to each other; real files hardly nest them.
 const MAX_NESTING: u32 = 4;
@@ -247,7 +250,13 @@ impl File<'_> {
         let mut image = match decoded.content {
             Content::Frame(frame) => {
                 let color = color::resolve(color, frame.color);
-                let data = color::to_rgb(&frame, &color, bit_depth, self.options.upsampling)?;
+                let data = color::to_rgb(
+                    &frame,
+                    &color,
+                    bit_depth,
+                    self.options.upsampling,
+                    self.options.threads,
+                )?;
                 let (width, height) = (frame.width, frame.height);
                 let raster = Raster { width, height, channels: 3, data };
                 Rendered { raster, color, premultiplied: false }
@@ -268,7 +277,7 @@ impl File<'_> {
             }
         };
         if transform {
-            image.raster = apply(image.raster, &decoded.transforms)?;
+            image.raster = self.apply(image.raster, &decoded.transforms)?;
         }
         if let Some(alpha) = decoded.alpha {
             let alpha = self.render_alpha(*alpha, bit_depth, transform)?;
@@ -296,10 +305,31 @@ impl File<'_> {
             Content::Overlay(..) => return Err(Error::Unsupported("overlay as alpha plane")),
         };
         if transform {
-            apply(raster, &decoded.transforms)
+            self.apply(raster, &decoded.transforms)
         } else {
             Ok(raster)
         }
+    }
+
+    /// Applies the transformations of an item.
+    fn apply<T: Sample>(
+        &self,
+        mut raster: Raster<T>,
+        transforms: &[&Property],
+    ) -> Result<Raster<T>> {
+        let threads = self.options.threads;
+        for property in transforms {
+            raster = match property {
+                Property::Crop(crop) => {
+                    let area = raster::crop_area(crop, raster.width, raster.height)?;
+                    raster.crop(threads, area)
+                }
+                &&Property::Rotate(turns) => raster.rotate(threads, turns),
+                &&Property::Mirror(horizontal) => raster.mirror(threads, horizontal),
+                _ => raster,
+            };
+        }
+        Ok(raster)
     }
 
     /// Decodes an item of any supported type, with its alpha plane unless it
@@ -315,7 +345,11 @@ impl File<'_> {
         }
         let inputs = self.meta.references_from(item.id, b"dimg");
         let content = match &item.kind {
-            b"hvc1" => Content::Frame(self.decode_coded(item)?),
+            b"hvc1" => {
+                let frame = decode_coded(&self.meta, self.data, self.options.max_pixels, item)?;
+                self.spend(frame.width * frame.height, 1)?;
+                Content::Frame(frame)
+            }
             b"grid" => Content::Frame(self.decode_grid(item)?),
             b"iden" => {
                 let &[source] = inputs else {
@@ -328,7 +362,7 @@ impl File<'_> {
                 let overlay = self.overlay(item)?;
                 let pixels = overlay.width.checked_mul(overlay.height);
                 let pixels = pixels.filter(|&n| n <= self.options.max_pixels);
-                self.spend(pixels.ok_or(Error::TooLarge)?)?;
+                self.spend(pixels.ok_or(Error::TooLarge)?, 1)?;
                 let images = inputs
                     .iter()
                     .map(|&id| self.decode_item(self.meta.item(id)?, is_alpha, nesting + 1))
@@ -367,38 +401,11 @@ impl File<'_> {
         Ok(Decoded { content, color, transforms, alpha, premultiplied })
     }
 
-    /// Decodes an `hvc1` item.
-    fn decode_coded(&self, item: &Item) -> Result<Frame> {
-        let config = self.meta.properties_of(item).find_map(|p| match p {
-            Property::HevcConfig(config) => Some(config),
-            _ => None,
-        });
-        let mut r = Reader::new(config.ok_or(Error::Invalid("missing HEVC configuration"))?);
-        r.take(21)?;
-        let length_size = (r.u8()? & 3) as usize + 1;
-        let mut decoder = Decoder::new(self.options.max_pixels);
-        for _ in 0..r.u8()? {
-            r.u8()?;
-            for _ in 0..r.u16()? {
-                let length = r.u16()? as usize;
-                decoder.push_nal(r.take(length)?)?;
-            }
-        }
-        let data = self.meta.item_data(item, self.data)?;
-        let mut r = Reader::new(&data);
-        while !r.is_empty() {
-            let length = r.uint(length_size)? as usize;
-            decoder.push_nal(r.take(length)?)?;
-        }
-        let frame = decoder.finish_picture()?;
-        self.spend(frame.width * frame.height)?;
-        Ok(frame)
-    }
-
-    /// Takes the pixels of an image off the budget.
-    fn spend(&self, pixels: usize) -> Result<()> {
+    /// Takes the pixels of `count` images off the budget.
+    fn spend(&self, pixels: usize, count: usize) -> Result<()> {
         // Tiny images count for more, as each one takes some effort.
-        let left = self.budget.get().checked_sub(pixels.max(1 << 12));
+        let cost = pixels.max(1 << 12).checked_mul(count);
+        let left = cost.and_then(|cost| self.budget.get().checked_sub(cost));
         self.budget.set(left.ok_or(Error::TooLarge)?);
         Ok(())
     }
@@ -426,52 +433,15 @@ impl File<'_> {
             return Err(Error::TooLarge);
         }
 
-        let mut canvas: Option<Frame> = None;
-        let (mut tile_width, mut tile_height) = (0, 0);
-        for (i, &id) in tiles.iter().enumerate() {
-            let tile = self.meta.item(id)?;
-            self.meta.check_essential(tile)?;
-            if &tile.kind != b"hvc1" {
-                return Err(Error::Unsupported("grid of anything but HEVC images"));
-            }
-            let transformed = self.meta.properties_of(tile).any(|p| {
-                matches!(p, Property::Crop(_) | Property::Rotate(1..) | Property::Mirror(_))
-            });
-            if transformed {
-                return Err(Error::Unsupported("grid of transformed images"));
-            }
-            let frame = self.decode_coded(tile)?;
-            let (sx, sy) = frame.chroma.subsampling();
-            let canvas = match &mut canvas {
-                Some(canvas) => canvas,
-                None => {
-                    (tile_width, tile_height) = (frame.width, frame.height);
-                    if tile_width * columns < width || tile_height * rows < height {
-                        return Err(Error::Invalid("grid tiles do not cover the image"));
-                    }
-                    if (columns > 1 && tile_width % sx != 0) || (rows > 1 && tile_height % sy != 0)
-                    {
-                        return Err(Error::Unsupported("grid tiles with odd sizes"));
-                    }
-                    let planes = (0..frame.planes.len()).map(|c| match c {
-                        0 => Plane::new(width, height),
-                        _ => Plane::new(width.div_ceil(sx), height.div_ceil(sy)),
-                    });
-                    canvas.insert(Frame {
-                        width,
-                        height,
-                        planes: planes.collect(),
-                        ..frame_description(&frame)
-                    })
-                }
-            };
-            if (frame.width, frame.height) != (tile_width, tile_height)
-                || frame.chroma != canvas.chroma
-                || frame.bit_depth_luma != canvas.bit_depth_luma
-                || frame.bit_depth_chroma != canvas.bit_depth_chroma
-            {
-                return Err(Error::Invalid("grid tiles differ in format"));
-            }
+        let tiles = tiles.iter().map(|&id| self.tile(id)).collect::<Result<Vec<_>>>()?;
+        let (meta, file, max_pixels) = (&self.meta, self.data, self.options.max_pixels);
+        // The first tile tells the format of all others.
+        let first = decode_coded(meta, file, max_pixels, tiles[0])?;
+        self.spend(first.width * first.height, tiles.len())?;
+        let canvas = Mutex::new(canvas(&first, (rows, columns), (width, height))?);
+        let place = |i: usize, frame: &Frame| {
+            // Nothing in here leaves the canvas in a state that matters.
+            let mut canvas = canvas.lock().unwrap_or_else(PoisonError::into_inner);
             for (from, to) in frame.planes.iter().zip(&mut canvas.planes) {
                 let (x, y) = (i % columns * from.width, i / columns * from.height);
                 if x >= to.width {
@@ -483,24 +453,104 @@ impl File<'_> {
                     d[x..x + n].copy_from_slice(&s[..n]);
                 }
             }
+        };
+        place(0, &first);
+        let format =
+            |f: &Frame| (f.width, f.height, f.chroma, f.bit_depth_luma, f.bit_depth_chroma);
+        let expected = format(&first);
+        drop(first);
+
+        let next = AtomicUsize::new(1);
+        // Tiles start in order, so all before a damaged one get finished, and
+        // the first error in the file is reported however many threads run.
+        let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
+        parallel::run(self.options.threads.min(tiles.len() - 1), || loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(tile) = tiles.get(i) else { break };
+            let result = decode_coded(meta, file, max_pixels, tile).and_then(|frame| {
+                if format(&frame) != expected {
+                    return Err(Error::Invalid("grid tiles differ in format"));
+                }
+                place(i, &frame);
+                Ok(())
+            });
+            if let Err(error) = result {
+                next.store(tiles.len(), Ordering::Relaxed);
+                let mut failure = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                if failure.as_ref().map_or(true, |&(first, _)| i < first) {
+                    *failure = Some((i, error));
+                }
+                break;
+            }
+        });
+        if let Some((_, error)) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(error);
         }
-        canvas.ok_or(Error::Invalid("grid without tiles"))
+        Ok(canvas.into_inner().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// An item that can be part of a grid.
+    fn tile(&self, id: u32) -> Result<&Item> {
+        let tile = self.meta.item(id)?;
+        self.meta.check_essential(tile)?;
+        if &tile.kind != b"hvc1" {
+            return Err(Error::Unsupported("grid of anything but HEVC images"));
+        }
+        let transformed = self
+            .meta
+            .properties_of(tile)
+            .any(|p| matches!(p, Property::Crop(_) | Property::Rotate(1..) | Property::Mirror(_)));
+        if transformed {
+            return Err(Error::Unsupported("grid of transformed images"));
+        }
+        Ok(tile)
     }
 }
 
-fn apply<T: Sample>(mut raster: Raster<T>, transforms: &[&Property]) -> Result<Raster<T>> {
-    for property in transforms {
-        raster = match property {
-            Property::Crop(crop) => {
-                let area = raster::crop_area(crop, raster.width, raster.height)?;
-                raster.crop(area)
-            }
-            &&Property::Rotate(turns) => raster.rotate(turns),
-            &&Property::Mirror(horizontal) => raster.mirror(horizontal),
-            _ => raster,
-        };
+/// An empty frame for a grid whose tiles look like `tile`.
+fn canvas(
+    tile: &Frame,
+    (rows, columns): (usize, usize),
+    (width, height): (usize, usize),
+) -> Result<Frame> {
+    let (sx, sy) = tile.chroma.subsampling();
+    if tile.width * columns < width || tile.height * rows < height {
+        return Err(Error::Invalid("grid tiles do not cover the image"));
     }
-    Ok(raster)
+    if (columns > 1 && tile.width % sx != 0) || (rows > 1 && tile.height % sy != 0) {
+        return Err(Error::Unsupported("grid tiles with odd sizes"));
+    }
+    let planes = (0..tile.planes.len()).map(|c| match c {
+        0 => Plane::new(width, height),
+        _ => Plane::new(width.div_ceil(sx), height.div_ceil(sy)),
+    });
+    Ok(Frame { width, height, planes: planes.collect(), ..frame_description(tile) })
+}
+
+/// Decodes an `hvc1` item.
+fn decode_coded(meta: &Meta, file: &[u8], max_pixels: usize, item: &Item) -> Result<Frame> {
+    let config = meta.properties_of(item).find_map(|p| match p {
+        Property::HevcConfig(config) => Some(config),
+        _ => None,
+    });
+    let mut r = Reader::new(config.ok_or(Error::Invalid("missing HEVC configuration"))?);
+    r.take(21)?;
+    let length_size = (r.u8()? & 3) as usize + 1;
+    let mut decoder = Decoder::new(max_pixels);
+    for _ in 0..r.u8()? {
+        r.u8()?;
+        for _ in 0..r.u16()? {
+            let length = r.u16()? as usize;
+            decoder.push_nal(r.take(length)?)?;
+        }
+    }
+    let data = meta.item_data(item, file)?;
+    let mut r = Reader::new(&data);
+    while !r.is_empty() {
+        let length = r.uint(length_size)? as usize;
+        decoder.push_nal(r.take(length)?)?;
+    }
+    decoder.finish_picture()
 }
 
 /// A copy of everything but the samples of a frame.

@@ -82,6 +82,20 @@ const NEXT_STATE_LPS: [u8; 64] = [
     33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
+/// Contexts after the more and the less probable bin, by the context before.
+static NEXT_CONTEXT: [[u8; 128]; 2] = {
+    let mut next = [[0; 128]; 2];
+    let mut context = 0;
+    while context < 128 {
+        let state = context >> 1;
+        let mps = context as u8 & 1;
+        next[0][context] = context as u8 + if state < 62 { 2 } else { 0 };
+        next[1][context] = NEXT_STATE_LPS[state] << 1 | (mps ^ (state == 0) as u8);
+        context += 1;
+    }
+    next
+};
+
 /// Probability state of one context: pStateIdx in the upper bits, valMps in bit 0.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Context(u8);
@@ -141,7 +155,24 @@ pub(crate) struct Cabac<'a> {
     pub generator: Option<Box<super::stress::Generator>>,
 }
 
+/// Four bytes at `pos`, with zeros behind the end of the data.
+#[cold]
+fn last_bytes(data: &[u8], pos: usize) -> u32 {
+    (0..4).fold(0, |v, i| v << 8 | data.get(pos + i).copied().unwrap_or(0) as u32)
+}
+
 impl<'a> Cabac<'a> {
+    /// Moves the engine out. Hot loops work on such a local copy, which the
+    /// compiler can keep in registers, and put it back at the end.
+    #[inline(always)]
+    pub fn take(&mut self) -> Self {
+        Cabac {
+            #[cfg(test)]
+            generator: self.generator.take(),
+            ..*self
+        }
+    }
+
     /// Starts decoding at byte `pos` of `data`.
     pub fn new(data: &'a [u8], pos: usize) -> Self {
         let mut c = Cabac {
@@ -160,7 +191,9 @@ impl<'a> Cabac<'a> {
     fn restart(&mut self, pos: usize) {
         self.pos = pos;
         self.range = 510;
-        self.value = (self.next_byte() << 8) | self.next_byte();
+        // The offset must be less than the range, which everything else here
+        // relies on. Only damaged streams start with more.
+        self.value = ((self.next_byte() << 8) | self.next_byte()).min((510 << 7) - 1);
         self.lookahead = 7;
     }
 
@@ -171,17 +204,22 @@ impl<'a> Cabac<'a> {
         b as u64
     }
 
-    #[inline]
+    /// Makes sure that at least 16 bits have been fetched early.
+    #[inline(always)]
     fn refill(&mut self) {
         if self.lookahead < 16 {
-            while self.lookahead <= 40 {
-                self.value = self.value << 8 | self.next_byte();
-                self.lookahead += 8;
-            }
+            let bytes = match self.data.get(self.pos..self.pos + 4) {
+                Some(&[a, b, c, d]) => u32::from_be_bytes([a, b, c, d]),
+                _ => last_bytes(self.data, self.pos),
+            };
+            self.value = self.value << 32 | bytes as u64;
+            self.pos += 4;
+            self.lookahead += 32;
         }
     }
 
     /// Fails once more bits have been consumed than the data holds.
+    #[inline(always)]
     pub fn check(&self) -> Result<()> {
         #[cfg(test)]
         if self.generator.is_some() {
@@ -193,39 +231,29 @@ impl<'a> Cabac<'a> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bin(&mut self, ctx: &mut Context) -> bool {
         #[cfg(test)]
         if let Some(g) = &mut self.generator {
             return g.bin(ctx);
         }
         self.refill();
-        let state = ctx.0 >> 1;
-        let mut bin = ctx.0 & 1;
-        let lps = RANGE_LPS[(state & 63) as usize][(self.range >> 6 & 3) as usize] as u32;
-        self.range -= lps;
-        let scaled = (self.range as u64) << self.lookahead;
-        if self.value < scaled {
-            if state < 62 {
-                ctx.0 += 2;
-            }
-            if self.range < 256 {
-                self.range <<= 1;
-                self.lookahead -= 1;
-            }
-        } else {
-            self.value -= scaled;
-            let shift = lps.leading_zeros() - 23;
-            self.range = lps << shift;
-            self.lookahead -= shift;
-            let mps = if state == 0 { bin ^ 1 } else { bin };
-            ctx.0 = NEXT_STATE_LPS[(state & 63) as usize] << 1 | mps;
-            bin ^= 1;
-        }
-        bin != 0
+        let context = (ctx.0 & 127) as usize;
+        let lps = RANGE_LPS[context >> 1][(self.range >> 6 & 3) as usize] as u32;
+        let mps_range = self.range - lps;
+        let scaled = (mps_range as u64) << self.lookahead;
+        // No branches: the outcome is hard to predict by nature.
+        let is_lps = self.value >= scaled;
+        self.value -= if is_lps { scaled } else { 0 };
+        let range = if is_lps { lps } else { mps_range };
+        let shift = range.leading_zeros() - 23;
+        self.range = range << shift;
+        self.lookahead -= shift;
+        ctx.0 = NEXT_CONTEXT[is_lps as usize][context];
+        (context & 1 == 1) != is_lps
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bypass(&mut self) -> bool {
         #[cfg(test)]
         if let Some(g) = &mut self.generator {
@@ -235,15 +263,31 @@ impl<'a> Cabac<'a> {
         self.lookahead -= 1;
         let scaled = (self.range as u64) << self.lookahead;
         let bin = self.value >= scaled;
-        if bin {
-            self.value -= scaled;
-        }
+        self.value -= if bin { scaled } else { 0 };
         bin
     }
 
     /// Reads `n` bypass bins as a fixed-length code (at most 32).
+    #[inline(always)]
     pub fn bypass_bits(&mut self, n: u32) -> u32 {
-        (0..n).fold(0, |v, _| v << 1 | self.bypass() as u32)
+        #[cfg(test)]
+        if self.generator.is_some() {
+            return (0..n).fold(0, |v, _| v << 1 | self.bypass() as u32);
+        }
+        if n > 16 {
+            return self.few_bypass_bits(n - 16) << 16 | self.few_bypass_bits(16);
+        }
+        self.few_bypass_bits(n)
+    }
+
+    /// Reads up to 16 bypass bins at once: they are the digits of a quotient.
+    #[inline(always)]
+    fn few_bypass_bits(&mut self, n: u32) -> u32 {
+        self.refill();
+        self.lookahead -= n;
+        let bits = (self.value >> self.lookahead) as u32 / self.range;
+        self.value -= ((bits * self.range) as u64) << self.lookahead;
+        bits
     }
 
     pub fn pcm_flag(&mut self) -> bool {

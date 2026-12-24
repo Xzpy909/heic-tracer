@@ -1,5 +1,7 @@
 //! Intra sample prediction (H.265 8.4.4.2).
 
+use std::ops::{Add, Mul, Shr};
+
 pub(crate) const PLANAR: u8 = 0;
 pub(crate) const DC: u8 = 1;
 pub(crate) const HORIZONTAL: u8 = 10;
@@ -20,6 +22,62 @@ const INVERSE_ANGLES: [i32; 15] = [
     -4096, -1638, -910, -630, -482, -390, -315, -256,
     -315, -390, -482, -630, -910, -1638, -4096,
 ];
+
+/// Up to this bit depth sums of products fit into 16 bits, so twice as many
+/// are calculated at once.
+const NARROW_DEPTH: u32 = 10;
+
+/// Number type for sums of products.
+trait Sum:
+    Copy + From<u16> + Add<Output = Self> + Mul<Output = Self> + Shr<u32, Output = Self>
+{
+    fn sample(self) -> u16;
+}
+
+impl Sum for u16 {
+    #[inline(always)]
+    fn sample(self) -> u16 {
+        self
+    }
+}
+
+impl Sum for u32 {
+    #[inline(always)]
+    fn sample(self) -> u16 {
+        self as u16
+    }
+}
+
+fn planar<S: Sum>(size: usize, n: &[u16], dst: &mut [u16], stride: usize) {
+    let corner = 2 * size;
+    let shift = size.trailing_zeros() + 1;
+    let number = |v: usize| S::from(v as u16);
+    let below = S::from(n[corner - size - 1]);
+    let right = S::from(n[corner + size + 1]);
+    let above = &n[corner + 1..][..size];
+    for y in 0..size {
+        let left = S::from(n[corner - 1 - y]);
+        let row = &mut dst[y * stride..][..size];
+        // What does not depend on x.
+        let base = below * number(y + 1) + number(size);
+        for (x, (d, &above)) in row.iter_mut().zip(above).enumerate() {
+            let sum = left * number(size - 1 - x)
+                + right * number(x + 1)
+                + S::from(above) * number(size - 1 - y)
+                + base;
+            *d = (sum >> shift).sample();
+        }
+    }
+}
+
+/// Mixes neighbouring samples of `src`; `fraction` is the weight of the
+/// second one in 32ths.
+fn interpolate<S: Sum>(out: &mut [u16], src: &[u16], fraction: u16) {
+    let (first, second, half) = (S::from(32 - fraction), S::from(fraction), S::from(16));
+    for ((d, &a), &b) in out.iter_mut().zip(src).zip(&src[1..]) {
+        *d = ((S::from(a) * first + S::from(b) * second + half) >> 5).sample();
+    }
+}
 
 /// What prediction needs to know about a block besides its neighbours.
 pub(crate) struct BlockInfo {
@@ -54,20 +112,10 @@ pub(crate) fn predict(info: &BlockInfo, n: &mut [u16], dst: &mut [u16], stride: 
     let edge_filter = info.is_luma && size < 32;
     match info.mode {
         PLANAR => {
-            let below = n[corner - size - 1] as u32;
-            let right = n[corner + size + 1] as u32;
-            for y in 0..size {
-                let left = n[corner - 1 - y] as u32;
-                let row = &mut dst[y * stride..][..size];
-                for (x, d) in row.iter_mut().enumerate() {
-                    let above = n[corner + 1 + x] as u32;
-                    let sum = (size - 1 - x) as u32 * left
-                        + (x + 1) as u32 * right
-                        + (size - 1 - y) as u32 * above
-                        + (y + 1) as u32 * below
-                        + size as u32;
-                    *d = (sum >> (info.log2_size + 1)) as u16;
-                }
+            if info.bit_depth <= NARROW_DEPTH {
+                planar::<u16>(size, n, dst, stride);
+            } else {
+                planar::<u32>(size, n, dst, stride);
             }
         }
         DC => {
@@ -151,16 +199,17 @@ fn angular(
     for j in 0..size {
         let position = (j as i32 + 1) * angle;
         let start = (ORIGIN as i32 + (position >> 5) + 1) as usize;
-        let fraction = (position & 31) as u32;
+        let fraction = (position & 31) as u16;
         let src = &reference[start..];
         let out: &mut [u16] =
             if vertical { &mut dst[j * stride..][..size] } else { &mut line[..size] };
         if fraction == 0 {
             out.copy_from_slice(&src[..size]);
         } else {
-            for (d, pair) in out.iter_mut().zip(src.windows(2)) {
-                let sum = (32 - fraction) * pair[0] as u32 + fraction * pair[1] as u32 + 16;
-                *d = (sum >> 5) as u16;
+            if info.bit_depth <= NARROW_DEPTH {
+                interpolate::<u16>(out, src, fraction);
+            } else {
+                interpolate::<u32>(out, src, fraction);
             }
         }
         if !vertical {

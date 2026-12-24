@@ -135,6 +135,9 @@ fn damaged_files_do_not_panic() {
     let rounds: u64 = std::env::var("FUZZ_ROUNDS").map_or(12, |v| v.parse().expect("FUZZ_ROUNDS"));
     let mut options = Options::default();
     options.max_pixels = 1 << 18;
+    options.threads = 3;
+    let mut single = options.clone();
+    single.threads = 1;
     let heic = files("heic", "heic").into_iter().map(|f| (f, true));
     let hevc = files("hevc", "hevc").into_iter().map(|f| (f, false));
     let inputs: Vec<_> = heic.chain(hevc).collect();
@@ -165,7 +168,9 @@ fn damaged_files_do_not_panic() {
                 if *is_heic {
                     let _ = read_info(&file);
                     let _ = read_exif(&file);
-                    let _ = decode_with(&file, &options);
+                    // Threads must not change the outcome, not even the error.
+                    let result = decode_with(&file, &options);
+                    assert!(result == decode_with(&file, &single), "threads");
                 } else {
                     let _ = decode_annex_b(&file, options.max_pixels);
                 }

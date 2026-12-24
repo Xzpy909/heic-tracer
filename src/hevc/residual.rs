@@ -28,7 +28,8 @@ pub(crate) fn scan_index(log2_size: u32, full_resolution: bool, mode: u8) -> u8 
 }
 
 /// Positions as (x, y) for each scan index of blocks of 1, 2, 4 and 8 units.
-static SCANS: [[[(u8, u8); 64]; 4]; 3] = {
+static SCANS: [[[(u8, u8); 64]; 4]; 3] = SCAN_TABLES;
+const SCAN_TABLES: [[[(u8, u8); 64]; 4]; 3] = {
     let mut scans = [[[(0u8, 0u8); 64]; 4]; 3];
     let mut log2 = 0;
     while log2 < 4 {
@@ -58,15 +59,41 @@ static SCANS: [[[(u8, u8); 64]; 4]; 3] = {
     scans
 };
 
-const SIG_CTX_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+/// Context increments of sig_coeff_flag by scan index and scan position, for
+/// 4x4 blocks and for sub-blocks with each pattern of coded neighbours.
+struct SigContexts {
+    whole: [[u8; 16]; 3],
+    part: [[[u8; 16]; 4]; 3],
+}
 
-/// Context by position in a sub-block, for each pattern of coded neighbours.
-const SIG_CTX_PATTERN: [[u8; 16]; 4] = [
-    [2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
-    [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    [2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0],
-    [2; 16],
-];
+static SIG_CONTEXTS: SigContexts = {
+    // By position in raster order.
+    let whole: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+    let part: [[u8; 16]; 4] = [
+        [2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        [2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0],
+        [2; 16],
+    ];
+    let mut out = SigContexts { whole: [[0; 16]; 3], part: [[[0; 16]; 4]; 3] };
+    let mut scan = 0;
+    while scan < 3 {
+        let mut n = 0;
+        while n < 16 {
+            let (x, y) = SCAN_TABLES[scan][2][n];
+            let at = (y * 4 + x) as usize;
+            out.whole[scan][n] = whole[at];
+            let mut pattern = 0;
+            while pattern < 4 {
+                out.part[scan][pattern][n] = part[pattern][at];
+                pattern += 1;
+            }
+            n += 1;
+        }
+        scan += 1;
+    }
+    out
+};
 
 const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
 
@@ -94,11 +121,13 @@ pub(crate) struct ResidualInfo {
 /// Parses one block and stores its scaled coefficients in `coeffs`, which
 /// must be zero before the call.
 pub(crate) fn decode(
-    c: &mut Cabac,
+    cabac: &mut Cabac,
     ctx: &mut Contexts,
     p: &ResidualParams,
-    coeffs: &mut [i32],
+    coeffs: &mut [i16],
 ) -> Result<ResidualInfo> {
+    let mut local = cabac.take();
+    let c = &mut local;
     let log2 = p.log2_size;
     let chroma = !p.is_luma as usize;
     let transform_skip = p.transform_skip_enabled
@@ -154,27 +183,25 @@ pub(crate) fn decode(
         } else {
             16
         };
-        let pattern = &SIG_CTX_PATTERN[right as usize | (below as usize) << 1];
-        let sub_offset = sig_offset + if p.is_luma && i > 0 { 3 } else { 0 };
-        for n in (0..first).rev() {
-            let sig = if n == 0 && infer_dc {
-                true
-            } else {
-                let (x, y) = positions[n];
-                let at = (y << 2 | x) as usize;
-                let inc = if log2 == 2 {
-                    SIG_CTX_4X4[at] as usize
-                } else if n == 0 && i == 0 {
-                    0
-                } else {
-                    pattern[at] as usize + sub_offset
-                };
-                c.bin(&mut ctx[sig_base + inc])
-            };
-            if sig {
-                significant[count] = n as u8;
+        let (increments, base) = if log2 == 2 {
+            (&SIG_CONTEXTS.whole[p.scan as usize], sig_base)
+        } else {
+            let pattern = right as usize | (below as usize) << 1;
+            let offset = sig_offset + if p.is_luma && i > 0 { 3 } else { 0 };
+            (&SIG_CONTEXTS.part[p.scan as usize][pattern], sig_base + offset)
+        };
+        for n in (1..first).rev() {
+            let sig = c.bin(&mut ctx[base + increments[n] as usize]);
+            significant[count & 15] = n as u8;
+            count += sig as usize;
+        }
+        if first > 0 {
+            // The top left coefficient of the block has its own context. That
+            // of a sub-block is known if it is the only one left.
+            let at = if i == 0 { sig_base } else { base + increments[0] as usize };
+            if (infer_dc && count == 0) || c.bin(&mut ctx[at]) {
+                significant[count & 15] = 0;
                 count += 1;
-                infer_dc = false;
             }
         }
         if count == 0 {
@@ -238,14 +265,15 @@ pub(crate) fn decode(
             info.columns = info.columns.max(x + 1);
             info.rows = info.rows.max(y + 1);
             coeffs[at] = if p.bypass {
-                level as i32
+                level as i16
             } else {
                 let factor = p.scaling.map_or(16, |m| m[at] as i64);
-                ((level * factor * scale + round) >> shift).clamp(-32768, 32767) as i32
+                ((level * factor * scale + round) >> shift).clamp(-32768, 32767) as i16
             };
         }
     }
     c.check()?;
+    *cabac = local;
     Ok(info)
 }
 
@@ -254,6 +282,7 @@ fn position_index(scan: &[(u8, u8)], x: usize, y: usize) -> usize {
 }
 
 /// Position of the last significant coefficient.
+#[inline(always)]
 fn last_position(c: &mut Cabac, ctx: &mut Contexts, p: &ResidualParams) -> (usize, usize) {
     let log2 = p.log2_size;
     let (offset, shift) = if p.is_luma {
@@ -289,6 +318,7 @@ fn last_position(c: &mut Cabac, ctx: &mut Contexts, p: &ResidualParams) -> (usiz
 }
 
 /// coeff_abs_level_remaining (9.3.3.11)
+#[inline(always)]
 fn remaining_level(c: &mut Cabac, rice: u32) -> Result<i64> {
     let mut prefix = 0;
     while c.bypass() {

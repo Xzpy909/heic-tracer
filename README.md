@@ -10,8 +10,9 @@ let image = heic_tracer::decode(&file)?;
 
 `decode` returns the primary image as interleaved RGB (RGBA if it has an alpha
 plane). `decode_with` takes options: 8-bit output, a pixel limit, chroma
-upsampling, and whether to apply rotation and cropping. `read_info` reads the
-size and other properties without decoding, `read_exif` returns the Exif data.
+upsampling, the number of threads, and whether to apply rotation and cropping.
+`read_info` reads the size and other properties without decoding, `read_exif`
+returns the Exif data.
 
 To try it on a file:
 
@@ -34,6 +35,13 @@ as their standard version.
 
 HEIC files store rotation outside of the Exif data and `decode` applies it, so
 the orientation tag in the Exif data must be ignored.
+
+## Speed
+
+Photos from phones consist of tiles, which are decoded on all CPU cores unless
+`Options::threads` says otherwise. A 12 megapixel photo takes 0.2 to 0.7 seconds
+on one core of a 2.1 GHz server, about as long as with libheif, and a third of
+that on four cores.
 
 ## The HEVC decoder
 
