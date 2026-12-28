@@ -79,3 +79,5 @@ rights to patents of third parties.
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
+
+Copyright 2026 xzpy. [NOTICE](NOTICE) has the credits.
