@@ -1,0 +1,13 @@
+heic-tracer
+Copyright 2026 xzpy
+https://github.com/Xzpy909/heic-tracer
+
+Licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or
+the MIT license (LICENSE-MIT) at your option.
+
+heic-tracer has no dependencies and includes no source code copied from other
+projects.
+
+The files in tests/data are not part of the compiled library. They were made
+from synthetic pictures with FFmpeg and x265 or by the project's own stream
+generator, and their expected results come from libheif, FFmpeg and libde265.
